@@ -74,7 +74,7 @@ def test_department_queue_and_ownership(client, login):
 
 def test_approval_duplicate_priority_and_notification(client, login):
     login("citizen")
-    place = {"label": "Synthetic Cedar Junction", "lat": 40.72, "lng": -73.98}
+    place = {"label": "Synthetic Cedar Junction", "lat": 12.97, "lng": 77.59}
     first = chat(client, text="Deep pothole blocking the eastbound lane", place=place, restart=True,
                  media_ids=[photo(client)])
     key = first["preview"]["id"]
@@ -382,3 +382,81 @@ def test_start_over_separates_model_history(client, login, monkeypatch):
     assert len(captured[1]) > len(captured[0])
     history = client.get("/api/chat").json()
     assert not history["pending"] and any(row["text"] == old for row in history["messages"])
+
+
+def test_direct_typesafe_decision(monkeypatch):
+    async def fake_request(url, key, timeout, *, body):
+        assert url == "https://api.typesafe.ai/v1/systemone"
+        assert key == "synthetic-typesafe-key"
+        assert body["model"] == "jev-latest"
+        assert body["questions"]["category"]["criteria"]["roads"]
+        assert body["questions"]["text_image_consistency"]["type"] == "noul"
+        answers = {name: {"choice": choice} for name, choice in
+                   (("intent", "civic_complaint"), ("category", "roads"), ("urgency", "normal"))}
+        answers.update({name: {"noul": .9} for name in providers.SCORES})
+        return {"answers": answers, "usage": {}}
+
+    monkeypatch.setattr(providers, "request", fake_request)
+    value, _ = asyncio.run(providers.invoke(
+        "jev", "typesafe", "jev-latest", "synthetic-typesafe-key",
+        "https://api.typesafe.ai/v1", providers.Routing(provider="typesafe", model="jev-latest"),
+        state={"text": "Pothole"}, questions=providers.QUESTIONS))
+    assert value["category"] == "roads"
+    assert value["text_image_consistency"] == .9
+
+
+def test_first_chat_succeeds_with_provider_audit(client, monkeypatch):
+    response = client.post("/api/auth/register", json={
+        "name": "First-Time Reporter", "email": f"first-{uuid4().hex[:8]}@example.test",
+        "password": "test-password-123",
+    })
+    assert response.status_code == 201
+    assert client.get("/api/complaints").json() == []
+    monkeypatch.setenv("GROQ_API_KEY", "synthetic-groq-key")
+
+    async def provider_decision(cap, provider, *_args, **_kwargs):
+        assert cap == "jev"
+        decision = providers.Decision(intent="civic_complaint", category="roads", urgency="normal")
+        return decision.model_dump(), {}
+
+    monkeypatch.setattr(providers, "invoke", provider_decision)
+    issue = report(client, {"label": "Synthetic First Chat Lane"})
+    history = client.get("/api/chat").json()["messages"]
+    assert any(row["role"] == "user" and "pothole" in row["text"].lower() for row in history)
+    assert any(row["role"] == "assistant" and issue in row["text"] for row in history)
+
+
+def test_typed_submit_guides_preview_without_a_provider(client, login, monkeypatch):
+    login("citizen")
+
+    async def unexpected_provider(*args, **kwargs):
+        raise AssertionError("Typed approval should not use a provider")
+
+    monkeypatch.setattr(providers, "run", unexpected_provider)
+    result = chat(client, text="Yes submit")
+    assert "Approve and submit" in result["text"]
+
+
+def test_hindi_pothole_fallback_and_named_landmark(client, login):
+    login("citizen")
+    response = chat(client, text="A leaking tap near a bench at Cubbon Park", restart=True)
+    assert response["preview"]["location"] == "Cubbon Park"
+    response = chat(client, text="सड़क पर बड़ा गड्ढा है", place={"label": "Cubbon Park"}, restart=True)
+    assert response["preview"]["department"] == "Roads & Infrastructure"
+
+
+def test_groq_rate_limit_uses_configured_openrouter(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter")
+    calls = []
+
+    async def invoke(cap, provider, *_args, **_kwargs):
+        calls.append(provider)
+        if provider == "groq":
+            raise providers.ProviderError("http_429", True)
+        return {"content": "Test reply"}, None
+
+    monkeypatch.setattr(providers, "invoke", invoke)
+    result = asyncio.run(providers.run("conversation", messages=[]))
+    assert result.provider == "openrouter"
+    assert set(calls) == {"groq", "openrouter"}

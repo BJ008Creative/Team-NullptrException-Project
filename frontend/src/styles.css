@@ -365,3 +365,5 @@ svg { flex-shrink:0; }
   .shell.collapsed { grid-template-columns:60px minmax(0,1fr); }
 
 }
+
+.map {height:clamp(300px, 58vh, 650px);isolation:isolate}.issue-map-canvas{height:100%}.issue-map-dot{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;border:2px solid white;color:white;font-weight:700}.issue-map-note{position:absolute;right:8px;top:8px;z-index:650;background:white;padding:4px}.issue-map-popup{list-style:none}.issue-map-popup small{display:block}

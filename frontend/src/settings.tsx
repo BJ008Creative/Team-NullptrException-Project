@@ -15,14 +15,14 @@ type DeveloperData = {general: General; models: Record<string, Record<string, st
   routes: Record<string, Route>; credentials: Record<string, Credential>; health: Health[]};
 
 const providerNames: Record<string, string> = {
-  groq: "Groq", openai: "OpenAI", openrouter: "OpenRouter", jev: "Jev · Vercel AI Gateway",
+  groq: "Groq", openai: "OpenAI", openrouter: "OpenRouter", jev: "Jev · Vercel AI Gateway", typesafe: "Jev · TypeSafe direct",
 };
 
 const providerUses: Record<string, string> = {
   groq: "Chat, voice transcription and image analysis",
   openai: "Chat, transcription, images and embeddings",
   openrouter: "Chat and structured responses",
-  jev: "Complaint classification and routing",
+  jev: "Complaint classification and routing", typesafe: "Direct complaint classification and routing",
 };
 
 type KeyStatus = Record<string, boolean>;
@@ -193,7 +193,7 @@ function ModelCard({capability, original, data}: {capability: string; original: 
   const [status, setStatus] = useState("");
   const [busy, setBusy] = useState(false);
   const models = (provider: string, fallback = false) => Object.entries(data.models[provider] || {}).filter(([, caps]) =>
-    caps.includes(capability === "jev" && fallback && provider !== "jev" ? "json" : data.capabilities[capability]));
+    caps.includes(capability === "jev" && fallback && !["jev", "typesafe"].includes(provider) ? "json" : data.capabilities[capability]));
   function choose(provider: string, fallback = false) {
     const model = models(provider, fallback)[0]?.[0] || "";
     setRoute(current => fallback ? {...current, fallback_provider: provider, fallback_model: model} : {...current, provider, model});

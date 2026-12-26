@@ -26,6 +26,7 @@ PROVIDERS = {
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY"),
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     "jev": ("https://ai-gateway.vercel.sh/v1", "AI_GATEWAY_API_KEY"),
+    "typesafe": ("https://api.typesafe.ai/v1", "TYPESAFE_API_KEY"),
 }
 MODELS = {
     "groq": {
@@ -40,8 +41,10 @@ MODELS = {
         "text-embedding-3-small": ["embedding"], "text-embedding-3-large": ["embedding"],
     },
     "openrouter": {"openai/gpt-4.1-mini": ["text", "tools", "json"]},
+    "typesafe": {"jev-latest": ["decision"], "jev-1.14.0": ["decision"]},
     "jev": {"typesafe-ai/jev": ["decision"], "typesafe-ai/jev-1.14.0": ["decision"]},
 }
+JEV_PROVIDERS = {"jev", "typesafe"}
 CAPS = {
     "planner": "tools", "conversation": "text", "jev": "decision", "classifier": "json",
     "asr": "audio", "vision": "vision", "comparison": "vision", "embedding": "embedding",
@@ -65,10 +68,18 @@ class Routing(BaseModel):
 
 def default_route(cap):
     if cap == "jev":
+        if os.getenv("TYPESAFE_API_KEY"):
+            return Routing(provider="typesafe", model="jev-latest")
         return Routing(provider="jev", model="typesafe-ai/jev")
     if cap == "embedding":
         return Routing(provider="openai", model="text-embedding-3-small")
     model = {"vision": GROQ_VISION, "comparison": GROQ_VISION, "asr": "whisper-large-v3-turbo"}.get(cap, GROQ_TEXT)
+    if cap == "asr":
+        return Routing(provider="groq", model=model, fallback_enabled=True,
+                       fallback_provider="openai", fallback_model="whisper-1")
+    if cap in {"conversation", "planner", "summary", "classifier"}:
+        return Routing(provider="groq", model=model, fallback_enabled=True,
+                       fallback_provider="openrouter", fallback_model="openai/gpt-4.1-mini")
     return Routing(provider="groq", model=model)
 
 
@@ -86,7 +97,7 @@ def route(db, cap):
 
 
 def compatible(cap, provider, model):
-    need = "json" if cap == "jev" and provider != "jev" else CAPS[cap]
+    need = "json" if cap == "jev" and provider not in JEV_PROVIDERS else CAPS[cap]
     return need in MODELS.get(provider, {}).get(model, [])
 
 
@@ -95,7 +106,7 @@ def validate_route(cap, settings):
     if settings.fallback_enabled:
         pairs.append((settings.fallback_provider, settings.fallback_model))
     for provider, model in pairs:
-        if not compatible(cap, provider, model) or (cap == "jev" and provider == settings.provider and provider != "jev"):
+        if not compatible(cap, provider, model) or (cap == "jev" and (provider, model) == pairs[0] and provider not in JEV_PROVIDERS):
             bad("The selected model has no verified support for this capability.", 422)
 
 
@@ -184,6 +195,22 @@ async def invoke(cap, provider, model, key, url, settings, *, messages=None, too
             raw = await request(url + "/audio/transcriptions", key, settings.timeout, form=form,
                                 files={"file": (media.name, stream, media.mime)})
         return Transcript.model_validate(raw).model_dump(), raw.get("usage")
+    if provider == "typesafe":
+        native = {}
+        for question in questions:
+            q = {k: v for k, v in question.items() if k != "name"}
+            if q["type"] == "predicate":
+                q["type"] = "noul"
+            if q["type"] == "choice" and isinstance(q.get("choices"), list):
+                q["criteria"] = {c["value"]: c["description"] for c in q.pop("choices")}
+            native[question["name"]] = q
+        raw = await request(url + "/systemone", key, settings.timeout, body={
+            "model": model, "state": state, "questions": native
+        })
+        answers = raw["answers"]
+        normalized = [{"name": name, "choice": answer.get("choice"),
+                       "probability": answer.get("noul")} for name, answer in answers.items()]
+        return parse_jev({"answers": normalized}), raw.get("usage")
     if provider == "jev":
         raw = await request(url + "/decisions", key, settings.timeout, body={
             "model": model, "input": json.dumps(state, ensure_ascii=False), "questions": questions
@@ -236,6 +263,8 @@ def credentials_for(db, cap):
                 secret = cipher().decrypt(personal[name].encode()).decode()
                 credentials.append((name, model, secret, PROVIDERS[name][0]))
     if not credentials:
+        if cap == "jev" and settings.fallback_enabled and not any(p == "openrouter" for p, _ in candidates):
+            candidates.append(("openrouter", "openai/gpt-4.1-mini"))
         credentials = [(p, m, *key_and_url(db, p)) for p, m in candidates if compatible(cap, p, m)]
     return settings, credentials
 
@@ -249,7 +278,7 @@ async def run(cap, **kwargs):
         if not key:
             continue
         call = kwargs.copy()
-        if cap == "jev" and provider != "jev":
+        if cap == "jev" and provider not in JEV_PROVIDERS:
             call["structured"] = True
             call["messages"] = [{"role": "system", "content": "Classify this civic request. Return a JSON object matching " +
                                  json.dumps(Decision.model_json_schema())},
@@ -257,14 +286,16 @@ async def run(cap, **kwargs):
         for attempt in range(settings.retries + 1):
             began = time.monotonic()
             try:
-                value, usage = await invoke(cap, provider, model, key, url, settings, **call)
+                selected_model = ("whisper-large-v3" if cap == "asr" and provider == "groq" and
+                                  model == "whisper-large-v3-turbo" and call.get("language") == "hi" else model)
+                value, usage = await invoke(cap, provider, selected_model, key, url, settings, **call)
             except (ValueError, TypeError, KeyError, IndexError, ValidationError):
                 last = ProviderError("invalid_response", True)
             except ProviderError as exc:
                 last = exc
             else:
-                log_call(cap, provider, model, began, fallback, usage=usage)
-                return Result(value, provider, model, fallback)
+                log_call(cap, provider, selected_model, began, fallback, usage=usage)
+                return Result(value, provider, selected_model, fallback)
             log_call(cap, provider, model, began, fallback, last.category)
             if not last.retryable:
                 raise last
