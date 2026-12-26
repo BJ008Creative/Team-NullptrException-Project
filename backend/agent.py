@@ -21,11 +21,11 @@ POLICY_FILE = ROOT / "rag/documents/civic_prototype_general_policies.txt"
 LIMIT = 3
 ID_PATTERN = re.compile(r"\bCV-[A-F0-9]{4,8}\b", re.I)
 KEYWORDS = {
-    "roads": r"pothole|sidewalk|road|footpath|crater",
-    "sanitation": r"garbage|trash|rubbish|waste|dumping|litter|bin\b",
-    "drainage": r"drain|water|flood|sewer",
-    "lighting": r"light|lamp|dark",
-    "parks": r"park|tree|playground|bench",
+    "roads": r"pothole|sidewalk|road|footpath|crater|गड्ढ|सड़क",
+    "sanitation": r"garbage|trash|rubbish|waste|dumping|कचरा|गंदगी|litter|bin\b",
+    "drainage": r"drain|water|flood|sewer|पानी|नाली|नल",
+    "lighting": r"light|lamp|dark|बत्ती",
+    "parks": r"park|tree|playground|bench|पार्क",
 }
 
 
@@ -75,7 +75,7 @@ def rules(text, visual, role, pending=False):
     return providers.Decision(intent=intent, category=category if category != "unknown" else observed,
         urgency="critical" if re.search(r"injur|live wire|collapse", value) else
         "high" if re.search(r"danger|unsafe|blocked|large|deep", value) else "normal",
-        context_sufficiency=.85 if len(tokens(text)) >= 2 else .3,
+        context_sufficiency=.85 if len(text.split()) >= 2 else .3,
         image_relevance=(.85 if observed != "unknown" else None),
         text_image_consistency=(.22 if observed != category else .94)
         if observed != "unknown" and category != "unknown" else None).model_dump()
@@ -137,7 +137,9 @@ def create_graph(db, user, conversation):
             elif pending["waiting"] == "description":
                 text = f'{pending["text"]} {original}'.strip() if pending["text"] else original
         if text:
-            location = re.search(r"\b(?:at|near|on|outside|in front of)\s+([^.!?\n]{4,100})", text, re.I)
+            location = re.search(r"\b(?:at|in)\s+([^.!?\n]{4,100})", text, re.I)
+            if not location:
+                location = re.search(r"\b(?:on|outside|in front of)\s+([^.!?\n]{4,100})", text, re.I)
             if location and not place:
                 place = {"label": location[1].strip(), "lat": None, "lng": None}
         active_images = [m for m in assets if m.mime.startswith("image/")][-3:]
@@ -279,7 +281,7 @@ def create_graph(db, user, conversation):
         passages = retrieve(db, state["text"]) if intent == "general_question" else []
         role_file = "admin" if user.role == "admin" else "citizen"
         prompt = (ROOT / "prompts/shared_rules.txt").read_text() + (ROOT / f"prompts/{role_file}_system_prompt.txt").read_text()
-        prompt += "\nRouting: " + json.dumps(state["decision"])
+        prompt += "\nReply in the language of the latest user message. Complaint submission requires the preview approval button. Do not claim the submission service is down or promise a later alert without a tool result. Routing: " + json.dumps(state["decision"])
         if passages:
             prompt += "\nPrototype policy excerpts: " + json.dumps(passages)
         recent = [] if state["request"].restart else conversation.messages[-10:]
@@ -404,6 +406,7 @@ def message(role, text, **data):
 
 
 def persist_response(db, user, convo, text, response, media_ids=(), restart=False):
+    db.add(convo)
     parent = provenance(db, user, "message", "user-provided", "text", {"text": text, "media_ids": list(media_ids)})
     key = provenance(db, user, "response", "AI-generated", "text", response, parent=parent)
     convo.messages = [*convo.messages[-98:], message("user", text, media_ids=list(media_ids), content_id=parent, restart=restart),

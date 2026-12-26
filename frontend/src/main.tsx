@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
@@ -6,16 +7,17 @@ import { ArrowRight, Bell, ChartNoAxesColumnIncreasing, CircleCheck, ClipboardLi
   House, Menu, BellRing, CircleUserRound, Layers3, ListChecks, LogOut, Map, MapPin, MessageSquareText, Plus, Settings, ShieldCheck, Sparkles, UsersRound } from "lucide-react";
 import { api, categories, date, err, send, statusLabels, type Page, type Account, type Invitation, type Issue, type Notice, type PublicIssue, type Status } from "./api";
 import { Button } from "./components/ui/button";
-import { CategoryIcon, Empty, Fault, IssueMap, IssueRows, Metric, SectionHead, Pager, QueryState } from "./ui";
+import { CategoryIcon, Empty, Fault, IssueRows, Metric, SectionHead, Pager, QueryState } from "./ui";
 import { ChatPage, useChatDraft } from "./chat";
 import { IssueDetail } from "./issues";
-import { SettingsPage, DeveloperAccess } from "./settings";
+import { SettingsPage } from "./settings";
 import "@fontsource/poppins/latin-400.css";
 import "@fontsource/poppins/latin-500.css";
 import "@fontsource/poppins/latin-700.css";
 import "./styles.css";
 import "./amal.css";
 
+const IssueMap = lazy(() => import("./issue-map"));
 const queryClient = new QueryClient({defaultOptions: {queries: {retry: false, staleTime: 15000}}});
 const devEmails = {citizen: "citizen@civicdesk.test", admin: "roads@civicdesk.test", volunteer: "volunteer@civicdesk.test"};
 function home(role: Account["role"]) {
@@ -26,6 +28,8 @@ const citizenNav = [
   {path: "chat", text: "Assistant", icon: MessageSquareText},
   {path: "settings", text: "Settings", icon: Settings},
   {path: "complaints", text: "My complaints", icon: ClipboardList},
+  {path: "map", text: "Issue map", icon: ClipboardList},
+  {path: "verification", text: "Verification", icon: ShieldCheck},
 ];
 const adminNav = [
   {path: "dashboard", text: "Overview", icon: House}, {path: "complaints", text: "Department queue", icon: ClipboardList},
@@ -83,7 +87,7 @@ function Login() {
           <label>Email address<input value={email} type="email" autoComplete="username" onChange={e => setEmail(e.target.value)} placeholder="you@example.com" required/></label>
           <label>Password<input value={password} type="password" autoComplete={register ? "new-password" : "current-password"}
             onChange={e => setPassword(e.target.value)} placeholder={register ? "At least 12 characters" : "Enter your password"} minLength={register ? 12 : 1} required/></label>
-          <Fault message={error}/>
+          <Fault message={error}/>{!register && error && <p>New to Amal? Choose Create a citizen account below.</p>}
           <Button type="submit" disabled={busy}>{busy ? "Please wait…" : register ? "Create account" : "Sign in"}<ArrowRight size={18}/></Button>
         </form>
         {identity === "citizen" && <div className="login-register">{register ? "Already have an account?" : "New to Amal?"}
@@ -126,7 +130,6 @@ function Shell({user}: {user: Account}) {
       {toggle}
       <nav aria-label="Workspace navigation">{nav.map(({path, text, icon: Icon}) =>
         <NavLink className={({isActive}) => isActive || (!admin && path === "complaints" && /\/(map|verification)$/.test(location.pathname)) ? "active" : ""} title={text} aria-label={text} to={`${prefix}/${path}`} key={path}><Icon size={19}/><span>{text}</span></NavLink>)}
-        <NavLink title="Notifications" aria-label="Notifications" to={`${prefix}/notifications`}><Bell size={19}/><span>Notifications</span>{unread > 0 && <small>{unread}</small>}</NavLink>
         {admin && user.developer && <NavLink aria-label="Developer Tools" to={`${prefix}/developer-settings`}><Settings size={19}/><span>Developer Tools</span></NavLink>}
       </nav>
       <div className="amal-account">
@@ -184,10 +187,9 @@ function ResidentSettings({user}: {user: Account}) {
         </select></label>
       </div>
     </details>}
-    <details open={user.role === "admin" || params.get("section") === "developer"}>
-      <summary>Developer Tools</summary>
-      {user.role === "admin" && user.developer ? <SettingsPage embedded/> : <DeveloperAccess/>}
-    </details>
+    {user.role === "admin" && user.developer && <details open>
+      <summary>Developer Tools</summary><SettingsPage embedded/>
+    </details>}
   </section>;
 }
 
@@ -262,8 +264,7 @@ function Complaints({user}: {user: Account}) {
     <div className="page-heading"><div><h1>{admin ? "Department queue" : "My complaints"}</h1>
       <p>{admin ? "Track and prioritize work assigned to your department." : "Follow your reports from submission through verification."}</p></div>
       {!admin && <Button asChild><Link to="/citizen/chat"><Plus size={18}/>Report an issue</Link></Button>}</div>
-    {!admin && <div className="related-links"><Link to="/citizen/map">Issue map</Link>
-      <Link to="/citizen/verification">Verification and invitations</Link></div>}
+
     <div className="filters">
       <label>Status<select value={status} onChange={e => change("status", e.target.value)}><option value="">All statuses</option>
         {Object.entries(statusLabels).map(([key,label]) => <option key={key} value={key}>{label}</option>)}</select></label>
@@ -283,13 +284,13 @@ function Complaints({user}: {user: Account}) {
 function PublicMap() {
   const [params] = useSearchParams();
   const focus = params.get("focus") || "";
-  const query = useQuery({queryKey: ["public", focus], queryFn: () => api<PublicIssue[]>("/public?focus=" + encodeURIComponent(focus))});
+  const query = useQuery({queryKey: ["public", focus], queryFn: () => api<PublicIssue[]>("/public?focus=" + encodeURIComponent(focus)), refetchInterval: 15000});
   return <>
     <div className="page-heading"><div><h1>Issue map</h1><p>Explore reported issues that residents chose to share.</p></div></div>
-    <Link className="text-link" to="/citizen/complaints">Back to My complaints</Link>
+    <Button asChild variant="outline"><Link to="/citizen/complaints">Back to My complaints</Link></Button>
     <QueryState query={query}/>
     {focus && query.data && !query.data.some(row => row.id === focus) && <p>This issue is no longer on the public map.</p>}
-    <section className="panel map-panel"><IssueMap focus={focus} issues={query.data || []}/>
+    <section className="panel map-panel"><Suspense fallback={<p role="status">Loading street map…</p>}><IssueMap focus={focus} issues={query.data || []}/></Suspense>
       <div className="map-legend">{Object.entries(categories).map(([key, label]) => <span key={key}><CategoryIcon category={key}/>{label}</span>)}</div></section>
   </>;
 }
@@ -345,7 +346,7 @@ function VerificationPage({user}: {user: Account}) {
   return <>
     <div className="page-heading"><div><h1>{isAdmin ? "Verification queue" : "Verification"}</h1>
       <p>{isAdmin ? "Review complaints awaiting confirmation and community outcomes." : "Review department repairs and help verify issues near you."}</p></div></div>
-    {!isAdmin && <Link className="text-link" to="/citizen/complaints">Back to My complaints</Link>}
+    {!isAdmin && <Button asChild variant="outline"><Link to="/citizen/complaints">Back to My complaints</Link></Button>}
     <div className="dashboard-grid verification-grid">
       <div className="stack">
         <section className="panel"><SectionHead title="Awaiting confirmation"/><QueryState query={issues}/>{issues.data && !issues.error && <><IssueRows issues={pending} admin={isAdmin}
@@ -409,7 +410,7 @@ function App() {
   if (account.isPending) return <main className="app-loading"><Layers3 size={28}/><span>Loading Amal…</span></main>;
   return <Routes>
     <Route path="/developer-tools" element={<Navigate replace to={!account.data ? "/login" :
-      account.data.role === "citizen" ? "/citizen/settings?section=developer" : "/admin/developer-settings"}/>}/>
+      account.data.role === "admin" && account.data.developer ? "/admin/developer-settings" : home(account.data.role)}/>}/>
     <Route path="/login" element={account.data ? <Navigate to={home(account.data.role)} replace/> : <Login/>}/>
     <Route path="/citizen/*" element={account.data?.role === "citizen" ? <Shell key={account.data.email} user={account.data}/> :
       <Navigate to={account.data ? "/admin/dashboard" : "/login"} replace/>}/>

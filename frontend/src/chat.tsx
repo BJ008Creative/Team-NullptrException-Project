@@ -38,10 +38,6 @@ function LocationPicker({value, onSave, onClose}: {value: Place | null; onSave: 
       onSave({label: label.trim(), lat: lat ? +lat : null, lng: lng ? +lng : null});}}>
       <label>Street or landmark<input required maxLength={250} value={label} onChange={e => setLabel(e.target.value)} placeholder="e.g. Oak Avenue near the library"/></label>
       <Button type="button" variant="outline" onClick={locate} disabled={finding}><LocateFixed size={16}/>{finding ? "Finding location…" : "Use current location"}</Button>
-      <div className="two-fields">
-        <label>Latitude<input type="number" step="any" min="-90" max="90" value={lat} onChange={e => setLat(e.target.value)}/></label>
-        <label>Longitude<input type="number" step="any" min="-180" max="180" value={lng} onChange={e => setLng(e.target.value)}/></label>
-      </div>
       <Fault message={error} onDismiss={() => setError("")}/><Button type="submit">Attach location</Button>
     </form>
   </Dialog>;
@@ -131,7 +127,7 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
   const maxBytes = (services.data?.audio_mb || 1) * 1024 * 1024;
   const [recording, setRecording] = useState(false);
   const [pendingAudio, setPendingAudio] = draft.pendingAudio;
-  const language = localStorage.getItem("amal-language") || "";
+  const [language, setLanguage] = useState(() => localStorage.getItem("amal-language") || "");
   const [disclose, setDisclose] = useState<Record<string, boolean>>({});
   const [optimistic, setOptimistic] = draft.optimistic;
   const inputFile = useRef<HTMLInputElement>(null);
@@ -223,7 +219,7 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
             const result = await api<Transcript>("/transcribe", {method: "POST", body});
             setText(current => [current.trimEnd(), result.text.trim()].filter(Boolean).join(" "));
             setTranscripts(current => ({...current, [item.id]: result}));
-          } else setError("Audio attached without a transcript. Type a description or set up speech in Developer Tools.");
+          } else setError("Audio attached without a transcript. Type a description or ask your administrator to configure speech.");
         } catch (reason) { setError(item.name + " attached. " + err(reason) + " Remove and reattach to retry."); }
       }
     } finally { setUploading(false); setProgress(""); }
@@ -430,7 +426,6 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
             : <WaitingDots label="Preparing transcript"/>}
         </div>}
         <Fault message={error} onDismiss={() => setError("")}/>
-        {error && !speech && error.includes("Developer Tools") && <Link className="text-link" to="/citizen/settings?section=developer">Open Developer Tools</Link>}
         {uploading && <small role="status">{progress}</small>}
         {!!failed.length && <div className="upload-errors">Failed: {failed.map(file => file.name).join(", ")}
           <button type="button" disabled={busy || uploading} onClick={() => addFiles(failed)}>Retry</button>
@@ -452,6 +447,12 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
               <Button type="button" variant="ghost" aria-label="Attach photo or audio" title="Attach photo or audio" disabled={busy || uploading || recording || !!pendingAudio} onClick={() => inputFile.current?.click()}><Upload size={17}/></Button>
               <Button type="button" variant="ghost" aria-label={recording ? "Stop recording" : "Record voice"} className={recording ? "recording" : ""}
                 title={speech ? "Dictate with " + speech.provider : "Speech provider required"} disabled={busy || uploading || pendingAudio || services.isPending} onClick={microphone}>{recording ? <Square size={14} fill="currentColor"/> : <Mic size={19}/>}</Button>
+              <Button type="button" variant="ghost" aria-label="Share location" onClick={() => setPicker(true)}><MapPin size={17}/></Button>
+              <select aria-label="Speech language" value={language} disabled={recording || pendingAudio} onChange={event => {
+                setLanguage(event.target.value);
+                localStorage.setItem("amal-language", event.target.value);
+              }}><option value="">Auto language</option>{user.languages?.map(code => <option key={code} value={code}>
+                {new Intl.DisplayNames(["en"], {type:"language"}).of(code)}</option>)}</select>
             </>}
           </div>
           <Button type="submit" disabled={!sendReady} aria-label="Send message"><ArrowUp size={19}/></Button>

@@ -1,3 +1,4 @@
+import re
 import asyncio
 import hashlib
 import logging
@@ -21,6 +22,7 @@ from .db import (
     DEMO, ROOT, Audit, Complaint, Content, Conversation, Draft, Evidence, LoginSession, Media,
     Notification, Operation, Preference, Report, ProviderSetting, Session, User, Verification, now,
 )
+from .map_region import SOUTH_INDIA_BOUNDS, in_south_india
 from .schemas import Action, Approval, Chat, CommunityResponse, Credential, Login, Preferences, Register, Settings
 from .services import (
     DEPARTMENTS, MEDIA_ROOT, attach, audit, bad, config, current_resolution, details,
@@ -145,7 +147,14 @@ def session_cookie(db, user, request, response):
 
 @app.get("/api/meta")
 def meta():
-    return {"demo": DEMO, "delivery": "demo simulation" if DEMO else "in-app only"}
+    return {
+        "demo": DEMO, "delivery": "demo simulation" if DEMO else "in-app only",
+        "map_tiles": {
+            "url": os.getenv("MAP_TILE_URL") or "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+            "attribution": os.getenv("MAP_TILE_ATTRIBUTION") or "© OpenStreetMap contributors",
+            "attribution_url": os.getenv("MAP_TILE_ATTRIBUTION_URL") or "https://www.openstreetmap.org/copyright",
+        },
+    }
 
 
 @app.post("/api/auth/login")
@@ -231,10 +240,18 @@ def view_issue(key: str, db: Db, user: Account):
 
 @app.get("/api/public")
 def public_issues(db: Db, user: Account, focus: str = ""):
-    rows = db.scalars(select(Complaint).where(Complaint.public.is_(True), Complaint.lat.is_not(None),
-        Complaint.lng.is_not(None)).order_by((Complaint.id == focus).desc(), Complaint.priority.desc()).limit(150))
-    return [{"id": row.id, "category": row.category, "status": row.status,
-             "lat": round(row.lat, 2), "lng": round(row.lng, 2)} for row in rows]
+    south, west, north, east = SOUTH_INDIA_BOUNDS
+    rows = db.scalars(select(Complaint).where(Complaint.public.is_(True),
+        Complaint.lat.between(south, north), Complaint.lng.between(west, east))
+        .order_by((Complaint.id == focus).desc(), Complaint.priority.desc()).execution_options(yield_per=150))
+    pins = []
+    for row in rows:
+        if in_south_india(row.lat, row.lng):
+            pins.append({"id": row.id, "category": row.category, "status": row.status,
+                         "lat": round(row.lat, 2), "lng": round(row.lng, 2)})
+            if len(pins) == 150:
+                break
+    return pins
 
 
 MIMES = {"image/jpeg", "image/png", "image/webp", "audio/webm", "audio/wav", "audio/x-wav", "audio/mpeg",
@@ -387,10 +404,8 @@ async def transcribe(db: Db, user: Account, media_id: str = Form(), language: st
 def conversation(db, user, lock=False):
     query = select(Conversation).where(Conversation.id == user.id)
     row = db.scalar(query.with_for_update() if lock else query)
-    if not row:
-        row = Conversation(id=user.id, messages=[])
-        db.add(row)
-    return row
+    # Delay inserting new conversations until model calls and their audit writes finish.
+    return row if row else Conversation(id=user.id, messages=[])
 
 
 @app.get("/api/chat")
@@ -406,7 +421,14 @@ async def chat(payload: Chat, db: Db, user: Account):
     # Lock the owning user before opening the conversation, including its first turn.
     db.scalar(select(User).where(User.id == user.id).with_for_update())
     convo = conversation(db, user, lock=True)
-    if payload.restart and not payload.text.strip() and not payload.media_ids:
+    if user.role == "citizen" and re.fullmatch(r"(?:yes(?:[,]?\s+submit)?|submit|approve|हाँ|हां)[.! ]*", payload.text.strip(), re.I) and not (payload.place or payload.media_ids):
+        waiting = (convo.pending or {}).get("waiting")
+        guidance = {"location": "Send the name of the street, park, or landmark first.",
+                    "description": "Describe the issue you want to report first.",
+                    "consistency": "Replace the photo or continue with text only first."}
+        result = {"text": guidance[waiting], "needs": waiting} if waiting in guidance else {
+            "text": "Use Approve and submit on your complaint preview. If there is no preview, send the issue description and location."}
+    elif payload.restart and not payload.text.strip() and not payload.media_ids:
         convo.pending = None
         result = {"text": "Tell me about the new issue whenever you’re ready."}
     else:
@@ -768,7 +790,15 @@ async def check_connection(provider, key, url, db, user):
     if not key:
         bad("Configure a provider key first.", 409)
     try:
-        if provider == "jev":
+        if provider == "typesafe":
+            result = await providers.request(url + "/systemone", key, 15, body={
+                "model": "jev-latest", "state": "A fictional pothole report.",
+                "questions": {"civic": {"type": "noul", "instructions": "Is this a civic report?"}},
+            })
+            if "noul" not in result.get("answers", {}).get("civic", {}):
+                raise providers.ProviderError("invalid_response")
+            available = ["jev-latest"]
+        elif provider == "jev":
             result = await providers.request(url + "/decisions", key, 15, body={
                 "model": providers.route(db, "jev").model, "input": "A fictional pothole report.",
                 "questions": [{"type": "predicate", "name": "civic", "instructions": "Is this a civic report?"}],

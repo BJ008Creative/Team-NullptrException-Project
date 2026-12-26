@@ -10,7 +10,7 @@ os.environ["APP_MODE"] = "demo"
 os.environ["DATABASE_URL"] = os.environ.get("CIVIC_TEST_DATABASE_URL", "sqlite:///" + str(Path(TEMP.name) / "test.sqlite"))
 os.environ["MEDIA_DIRECTORY"] = str(Path(TEMP.name) / "media")
 os.environ["SETTINGS_ENCRYPTION_KEY"] = Fernet.generate_key().decode()
-for key in ("GROQ_API_KEY", "AI_GATEWAY_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"):
+for key in ("GROQ_API_KEY", "AI_GATEWAY_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "TYPESAFE_API_KEY"):
     os.environ[key] = ""
 
 from fastapi.testclient import TestClient
