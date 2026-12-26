@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useId, useEffect, useRef, useState, type ReactNode } from "react";
 import { ArrowUpRight, CircleCheck, Construction, Droplets, Flag, Lamp, Leaf, MapPin, Navigation, Trash2 } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { type Issue, type PublicIssue, type Status, categories, statusLabels, date } from "./api";
@@ -14,8 +14,16 @@ export function CategoryIcon({category}: {category: string}) {
   return <span className={`category-icon ${category}`}><Icon size={18}/></span>;
 }
 
-export function Fault({message}: {message?: string}) {
-  return message ? <p className="fault" role="alert">{message}</p> : null;
+export function Fault({message, onDismiss}: {message?: string; onDismiss?: () => void}) {
+  const [dismissed, setDismissed] = useState(false);
+  useEffect(() => setDismissed(false), [message]);
+  return message && !dismissed ? <div className="fault" role="alert">
+    <span>{message}</span>
+    <button type="button" aria-label="Dismiss warning" onClick={() => {
+      setDismissed(true);
+      onDismiss?.();
+    }}>&#215;</button>
+  </div> : null;
 }
 
 export function Empty({title, text}: {title: string; text: string}) {
@@ -34,16 +42,17 @@ export function IssueRows({issues, admin, onOpen}: {issues: Issue[]; admin?: boo
 }
 
 export function Dialog({title, children, onClose}: {title: string; children: ReactNode; onClose: () => void}) {
+  const titleId = useId();
   const element = useRef<HTMLDialogElement>(null);
   useEffect(() => { element.current?.showModal(); }, []);
-  return <dialog ref={element} className="dialog" onCancel={event => { event.preventDefault(); onClose(); }}
+  return <dialog aria-labelledby={titleId} ref={element} className="dialog" onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <div className="dialog-head"><h2>{title}</h2><Button onClick={onClose} variant="ghost" aria-label="Close dialog">✕</Button></div>
+    <div className="dialog-head"><h2 id={titleId}>{title}</h2><Button onClick={onClose} variant="ghost" aria-label="Close dialog">✕</Button></div>
     <div className="dialog-body">{children}</div>
   </dialog>;
 }
 
-const palette = ["#5d4ee8", "#2a9c9a", "#ec8b54", "#e0af42", "#4d9971"];
+const palette = ["#11c580", "#2a9c9a", "#ec8b54", "#e0af42", "#4d9971"];
 const mapWidth = 670, mapHeight = 330;
 
 function drawMap(canvas: HTMLCanvasElement) {
@@ -83,10 +92,13 @@ function drawMap(canvas: HTMLCanvasElement) {
   ctx.restore();
 }
 
-export function IssueMap({issues, compact = false}: {issues: PublicIssue[]; compact?: boolean}) {
+export function IssueMap({issues, compact = false, focus}: {issues: PublicIssue[]; compact?: boolean; focus?: string}) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const [selected, setSelected] = useState<PublicIssue | null>(null);
   useEffect(() => { if (canvas.current) drawMap(canvas.current); }, []);
+  useEffect(() => {
+    if (focus) setSelected(issues.find(row => row.id === focus) || null);
+  }, [issues, focus]);
   const shown = issues.slice(0, 100);
   const latitudes = shown.map(issue => issue.lat);
   const longitudes = shown.map(issue => issue.lng);
@@ -122,4 +134,21 @@ export function Metric({label, value, detail, tone, icon}: {label: string; value
 
 export function SectionHead({title, children}: {title: string; children?: ReactNode}) {
   return <div className="section-heading"><h2>{title}</h2>{children}</div>;
+}
+
+export function QueryState({query}: {query: {isPending: boolean; error: unknown; refetch: () => unknown}}) {
+  if (query.isPending) return <p className="loading" role="status">Loading...</p>;
+  if (query.error) return <div className="panel-body" role="alert">{String(query.error instanceof Error ? query.error.message : query.error)}
+    <Button type="button" variant="outline" onClick={() => query.refetch()}>Retry</Button></div>;
+  return null;
+}
+
+export function Pager({page, total, change}: {page: number; total: number; change: (n: number) => void}) {
+  const pages = Math.max(1, Math.ceil(total / 25));
+  if (pages === 1 && page === 1) return null;
+  return <div className="pager">
+    <Button variant="outline" disabled={page <= 1} onClick={() => change(page - 1)}>Previous</Button>
+    <span>Page {page} of {pages}</span>
+    <Button variant="outline" disabled={page >= pages} onClick={() => change(page + 1)}>Next</Button>
+  </div>;
 }

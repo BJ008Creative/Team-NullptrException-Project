@@ -140,6 +140,15 @@ def test_community_invitation_scopes_and_reopens(client, login):
     login("volunteer")
     invitation = next(row for row in client.get("/api/verification").json() if row["complaint_id"] == key)
     assert invitation["lat"] == 40.72 and "location" not in invitation
+    assert invitation["photos"] and invitation["repair_at"]
+    repair_url = "/api/media/" + invitation["photos"][0]
+    assert client.get(repair_url).status_code == 200
+    notice = next(item for item in client.get("/api/notifications?page=1").json()["items"]
+                  if item["complaint_id"] == key and item["target"] == "verification")
+    assert notice["invitation"] == invitation["id"]
+    assert client.post(f'/api/verification/{invitation["id"]}', json={
+        "feedback": "Still broken", "approved": True, "media_ids": [photo(client)]
+    }, headers={"Idempotency-Key": str(uuid4())}).status_code == 422
     assert client.get(f"/api/complaints/{key}").status_code == 404
     payload = {"outcome": "unresolved", "feedback": "The hole remains.", "approved": True,
                "media_ids": [photo(client)]}
@@ -150,6 +159,7 @@ def test_community_invitation_scopes_and_reopens(client, login):
     result = client.post(f'/api/verification/{invitation["id"]}', json=payload, headers=headers)
     assert result.status_code == 200, result.text
     assert result.json()["status"] == "NotResolved"
+    assert client.get(repair_url).status_code == 404
     assert client.post(f'/api/verification/{invitation["id"]}', json=payload, headers=headers).status_code == 200
 
 
@@ -183,6 +193,13 @@ def test_provider_validation_secret_and_fallback(client, login, monkeypatch):
     with TestClient(app, base_url="https://testserver") as secure:
         assert secure.post("/api/auth/login", json={"email":"roads@civicdesk.test", "password":"SyntheticPassword2026"}).status_code == 200
         assert secure.put("/api/developer/credentials/jev", json={"key": mock_key}).status_code == 200
+        for provider in ("openrouter", "groq", "openai"):
+            endpoint = f"/api/developer/credentials/{provider}"
+            assert secure.put(endpoint, json={"key": mock_key}).status_code == 200
+            settings = secure.get("/api/developer")
+            assert settings.json()["credentials"][provider]["stored"]
+            assert mock_key not in settings.text
+            assert secure.delete(endpoint).status_code == 200
         assert mock_key not in secure.get("/api/developer").text
     with Session() as db:
         secret = db.get(ProviderSetting, "key:jev").secret
@@ -246,6 +263,10 @@ def test_whisper_provenance_and_editable_canonical(client, login, monkeypatch):
         return await original_run(cap, **args)
 
     monkeypatch.setattr(providers, "run", asr)
+    before = set(providers.MEDIA_ROOT.iterdir())
+    dictated = client.post("/api/dictate", files={"file": ("voice.wav", audio.getvalue(), "audio/wav")})
+    assert dictated.json() == {"text": "There is a deep pothole."}
+    assert set(providers.MEDIA_ROOT.iterdir()) == before
     asr_response = client.post("/api/transcribe", data={"media_id": clip["id"], "language": "en"})
     assert asr_response.status_code == 200, asr_response.text
     transcript = asr_response.json()
@@ -271,3 +292,93 @@ def test_policy_rejection_does_not_activate_fallback(monkeypatch):
     with pytest.raises(providers.ProviderError, match="policy_rejection"):
         asyncio.run(providers.run("jev", state={"text": "sample"}, questions=providers.QUESTIONS))
     assert candidates == ["jev"]
+
+
+def test_personal_keys_are_scoped_and_used(monkeypatch):
+    with TestClient(app, base_url="https://testserver") as client:
+        def switch(account):
+            assert client.post("/api/auth/login", json={"email": f"{account}@civicdesk.test",
+                                                        "password": "SyntheticPassword2026"}).status_code == 200
+        switch("citizen")
+        key = "synthetic-personal-key"
+        path = "/api/me/keys"
+        result = client.put(path, json={"groq": {"key": key}, "openai": {"key": key}})
+        assert result.json()["groq"] and key not in result.text
+        routes = client.get("/api/me/providers")
+        assert key not in routes.text and routes.json()["routes"]["asr"][0]["provider"] == "groq"
+
+        async def check_models(url, secret, timeout):
+            assert secret == key
+            return {"data": [{"id": "whisper-large-v3-turbo"}]}
+
+        monkeypatch.setattr(providers, "request", check_models)
+        assert client.post("/api/me/keys/groq/test").json()["connected"]
+        assert client.put(path, json={"unsupported": {"key": key}}).status_code == 422
+        assert client.put("/api/developer/credentials/groq", json={"key": key}).status_code == 403
+        calls = []
+
+        async def fake_invoke(cap, provider, model, secret, *args, **kwargs):
+            calls.append((provider, secret))
+            raise providers.ProviderError("configuration_required", True)
+
+        monkeypatch.setattr(providers, "invoke", fake_invoke)
+        chat(client, text="How can I report an issue?")
+        assert ("groq", key) in calls
+        switch("neighbor")
+        assert not any(client.get(path).json().values())
+        switch("citizen")
+        assert not any(client.put(path, json={"groq": None, "openai": None}).json().values())
+
+
+def test_paged_inbox_and_location_opt_out(client, login):
+    from backend.db import Notification, User
+    login("neighbor")
+    with Session.begin() as db:
+        owner = db.scalar(select(User.id).where(User.email == "neighbor@civicdesk.test"))
+        for i in range(101):
+            db.add(Notification(user_id=owner, message="Update", read=i > 0, dedupe=f"nearby:test{i}"))
+    first = client.get("/api/notifications?page=1").json()
+    assert first["total"] >= 101 and first["unread"] >= 1
+    assert len(first["items"]) == 25 and first["items"][0]["target"] == "map"
+    assert client.get("/api/notifications?page=5").json()["items"]
+    assert client.post("/api/notifications/read").status_code == 200
+    assert client.get("/api/notifications?page=1").json()["unread"] == 0
+    assert client.put("/api/preferences", json={"verify": True, "nearby": False}).status_code == 422
+    assert client.put("/api/preferences", json={"verify": True, "nearby": False, "lat": 1, "lng": 2}).is_success
+    assert client.put("/api/preferences", json={"verify": False, "nearby": False}).is_success
+    assert client.get("/api/preferences").json() is None
+
+
+def test_recent_report_on_old_complaint(client, login):
+    from datetime import timedelta
+    from backend.db import Complaint, now
+    login("citizen")
+    issue = report(client, {"label": "Synthetic age filter street"})
+    with Session.begin() as db:
+        db.get(Complaint, issue).created_at = now() - timedelta(days=100)
+    data = client.get("/api/complaints?page=1&days=7").json()
+    assert data["total"] >= 1 and any(row["id"] == issue for row in data["items"])
+    summary = client.get("/api/complaint-summary").json()
+    assert summary["total"] == client.get("/api/complaints?page=1").json()["total"]
+    assert summary["total"] == sum(summary[k] for k in ("NotResolved", "WorkInProgress", "AdminVerified", "Completed"))
+
+
+def test_start_over_separates_model_history(client, login, monkeypatch):
+    login("citizen")
+    old = "A large pothole is blocking the lane"
+    assert chat(client, text=old, restart=True)["needs"] == "location"
+    assert client.get("/api/chat").json()["pending"]
+    captured = []
+
+    async def offline(cap, **kwargs):
+        if cap == "conversation":
+            captured.append([entry["content"] for entry in kwargs["messages"]])
+        raise providers.ProviderError("configuration_required", True)
+
+    monkeypatch.setattr(providers, "run", offline)
+    chat(client, text="hello", restart=True)
+    chat(client, text="hello")
+    assert len(captured) == 2 and all(old not in entries for entries in captured)
+    assert len(captured[1]) > len(captured[0])
+    history = client.get("/api/chat").json()
+    assert not history["pending"] and any(row["text"] == old for row in history["messages"])

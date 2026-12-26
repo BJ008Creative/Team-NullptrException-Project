@@ -282,7 +282,9 @@ def create_graph(db, user, conversation):
         prompt += "\nRouting: " + json.dumps(state["decision"])
         if passages:
             prompt += "\nPrototype policy excerpts: " + json.dumps(passages)
-        history = [{"role": m["role"], "content": m["text"]} for m in conversation.messages[-10:]]
+        recent = [] if state["request"].restart else conversation.messages[-10:]
+        start = max((i for i, message in enumerate(recent) if message.get("restart")), default=0)
+        history = [{"role": m["role"], "content": m["text"]} for m in recent[start:]]
         return {"messages": [{"role": "system", "content": prompt}, *history,
                              {"role": "user", "content": state["text"]}], "context": passages, "iterations": 0}
 
@@ -345,7 +347,7 @@ def create_graph(db, user, conversation):
             if state["context"]:
                 answer = "\n\n".join(f'{p["text"]} [{p["section"]}]' for p in state["context"])
             elif intent == "casual_conversation":
-                answer = "Hi! I can help you report a civic issue, check a complaint, or answer questions about CivicDesk."
+                answer = "Hi! I can help you report a civic issue, check a complaint, or answer questions about Amal."
             else:
                 answer = "The conversation provider is unavailable. I can still help with civic reports and prototype policy questions."
             return {"calls": [], "result": {"text": answer, "sources": state["context"]}}
@@ -401,9 +403,9 @@ def message(role, text, **data):
     return {"role": role, "text": text, "at": now().isoformat(), **data}
 
 
-def persist_response(db, user, convo, text, response, media_ids=()):
+def persist_response(db, user, convo, text, response, media_ids=(), restart=False):
     parent = provenance(db, user, "message", "user-provided", "text", {"text": text, "media_ids": list(media_ids)})
     key = provenance(db, user, "response", "AI-generated", "text", response, parent=parent)
-    convo.messages = [*convo.messages[-98:], message("user", text, media_ids=list(media_ids), content_id=parent),
+    convo.messages = [*convo.messages[-98:], message("user", text, media_ids=list(media_ids), content_id=parent, restart=restart),
                       message("assistant", **response, content_id=key)]
     return convo.messages[-1]

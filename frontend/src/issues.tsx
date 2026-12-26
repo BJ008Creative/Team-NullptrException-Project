@@ -14,10 +14,15 @@ const actions: Record<Action, string> = {
 };
 
 function EvidenceInput({files, setFiles, required = false}: {files: File[]; setFiles: (files: File[]) => void; required?: boolean}) {
-  return <label className="evidence-input"><Camera size={21}/><span>{files.length ? files.map(file => file.name).join(", ") :
+  const [overflow, setOverflow] = useState("");
+  return <><label className="evidence-input"><Camera size={21}/><span>{files.length ? files.map(file => file.name).join(", ") :
     required ? "Choose an evidence photo" : "Attach evidence photos (optional)"}</span>
-    <input type="file" accept="image/jpeg,image/png,image/webp" multiple required={required}
-      onChange={e => setFiles(Array.from(e.target.files || []).slice(0, 8))}/></label>;
+    <small>Up to 8 photos</small><input type="file" accept="image/jpeg,image/png,image/webp" multiple required={required}
+      onChange={e => {
+        const chosen = Array.from(e.target.files || []);
+        setOverflow(chosen.length > 8 ? "Not included: " + chosen.slice(8).map(file => file.name).join(", ") : "");
+        setFiles(chosen.slice(0, 8));
+      }}/></label><Fault message={overflow} onDismiss={() => setOverflow("")}/></>;
 }
 
 export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string; admin: boolean; onClose: () => void; readOnly?: boolean}) {
@@ -99,36 +104,43 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
 
 export function VerificationForm({invitation, onClose}: {invitation: Invitation; onClose: () => void}) {
   const client = useQueryClient();
-  const [outcome, setOutcome] = useState("fixed");
+  const [outcome, setOutcome] = useState("");
+  const [receipt, setReceipt] = useState("");
   const [feedback, setFeedback] = useState("");
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const saved = useRef<{signature: string; id: string; media: Media[]} | undefined>(undefined);
   async function submit() {
+    if (!outcome || busy) return;
     setBusy(true); setError("");
     try {
       const signature = JSON.stringify([outcome, feedback, files.map(file => [file.name, file.lastModified, file.size])]);
       if (saved.current?.signature !== signature) {
         saved.current = {signature, id: crypto.randomUUID(), media: await Promise.all(files.map(upload))};
       }
-      await send(`/verification/${invitation.id}`, {outcome, feedback, approved: true, media_ids: saved.current.media.map(x => x.id)}, "POST", saved.current.id);
+      const result = await send<{status: Detail["status"]}>(`/verification/${invitation.id}`, {outcome, feedback, approved: true, media_ids: saved.current.media.map(x => x.id)}, "POST", saved.current.id);
+      setReceipt(statusLabels[result.status]);
       await client.invalidateQueries();
-      onClose();
     } catch (error) {setError(err(error));}
     finally {setBusy(false);}
   }
   return <Dialog title="Community verification" onClose={onClose}>
     <div className="detail-title"><CategoryIcon category={invitation.category}/><div><h3>{categories[invitation.category]}</h3>
       <p>{invitation.complaint_id} · Approx. {invitation.lat ?? "—"}, {invitation.lng ?? "—"}</p></div></div>
-    {invitation.state !== "pending" ? <p className="notice-box"><CircleCheck size={17}/> Invitation {invitation.state}.</p> :
+    <p>{invitation.department}{invitation.repair_at && " reported a repair on " + date(invitation.repair_at)}</p>
+    {receipt ? <div className="notice-box" role="status">Observation saved. Complaint status: {receipt}. <Button onClick={onClose}>Done</Button></div> :
+    invitation.state !== "pending" ? <p className="notice-box"><CircleCheck size={17}/> Invitation {invitation.state}.</p> :
       <form className="form" onSubmit={e => {e.preventDefault(); void submit();}}>
         <p>Inspect the location and describe what you can see. This invitation expires {date(invitation.expires_at)}.</p>
-        <label>Observation<select value={outcome} onChange={e => setOutcome(e.target.value)}>
-          <option value="fixed">The issue appears fixed</option><option value="unresolved">The issue remains</option></select></label>
+        <div className="evidence-grid">{invitation.photos?.map(id =>
+          <a key={id} href={`/api/media/${id}`} target="_blank" rel="noreferrer"><img src={`/api/media/${id}`} alt="Department repair photo"/></a>)}</div>
+        <label>Observation<select required disabled={busy} value={outcome} onChange={e => setOutcome(e.target.value)}>
+          <option value="">Choose what you observed</option><option value="fixed">The issue appears fixed</option><option value="unresolved">The issue remains</option></select></label>
+        {outcome && <p className="notice-box" role="status">{outcome === "fixed" ? "Submitting will close this complaint as completed." : "Submitting will reopen this complaint."}</p>}
         <label>Field notes<textarea required value={feedback} maxLength={4000} onChange={e => setFeedback(e.target.value)}/></label>
         <EvidenceInput files={files} setFiles={setFiles} required/>
-        <Fault message={error}/><Button disabled={busy}>{busy ? "Submitting…" : "Submit observation"}</Button>
+        <Fault message={error} onDismiss={() => setError("")}/><Button disabled={busy || !outcome}>{busy ? "Submitting…" : "Submit observation"}</Button>
       </form>}
   </Dialog>;
 }

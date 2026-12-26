@@ -12,14 +12,14 @@ from uuid import UUID
 from fastapi import Depends, FastAPI, File, Form, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pwdlib import PasswordHash
-from sqlalchemy import select
+from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
 from . import agent, approval, providers
 from .db import (
     DEMO, ROOT, Audit, Complaint, Content, Conversation, Draft, Evidence, LoginSession, Media,
-    Notification, Operation, Preference, ProviderSetting, Session, User, Verification, now,
+    Notification, Operation, Preference, Report, ProviderSetting, Session, User, Verification, now,
 )
 from .schemas import Action, Approval, Chat, CommunityResponse, Credential, Login, Preferences, Register, Settings
 from .services import (
@@ -102,7 +102,15 @@ def identify(request: Request, db: Db):
     return db.get(User, login.user_id)
 
 
-Account = Annotated[User, Depends(identify)]
+async def current_account(user: Annotated[User, Depends(identify)]):
+    token = providers.account_id.set(user.id)
+    try:
+        yield user
+    finally:
+        providers.account_id.reset(token)
+
+
+Account = Annotated[User, Depends(current_account)]
 
 
 def developer(user: Account):
@@ -178,17 +186,42 @@ def me(db: Db, user: Account):
 
 @app.get("/api/complaints")
 def list_issues(db: Db, user: Account, status: str = "", category: str = "",
-                sort: str = "priority", days: int = Query(0, ge=0, le=365)):
+                sort: str = "priority", days: int = Query(0, ge=0, le=365),
+                page: int | None = Query(None, ge=1)):
     query = query_queue(db, user)
     if status:
         query = query.where(Complaint.status == status)
     if category:
         query = query.where(Complaint.category == category)
     if days:
-        query = query.where(Complaint.created_at >= now() - timedelta(days=days))
+        since = now() - timedelta(days=days)
+        if user.role == "citizen":
+            query = query.where(Complaint.id.in_(select(Report.complaint_id).where(
+                Report.user_id == user.id, Report.created_at >= since)))
+        else:
+            query = query.where(Complaint.created_at >= since)
     order = (Complaint.updated_at.desc(),) if sort == "recent" or user.role == "citizen" else (
         Complaint.priority.desc(), Complaint.sla_flag.desc(), Complaint.created_at, Complaint.updated_at.desc())
-    return [issue_json(db, issue) for issue in db.scalars(query.order_by(*order).limit(250))]
+    ordered = query.order_by(*order, Complaint.id)
+    if page is None:
+        return [issue_json(db, issue) for issue in db.scalars(ordered.limit(250))]
+    total = db.scalar(select(func.count()).select_from(query.subquery()))
+    rows = db.scalars(ordered.limit(25).offset((page - 1) * 25))
+    return {"total": total, "items": [issue_json(db, issue) for issue in rows]}
+
+
+@app.get("/api/complaint-summary")
+def complaint_summary(db: Db, user: Account):
+    scoped = query_queue(db, user).subquery()
+    columns = scoped.c
+    counts = db.execute(select(
+        func.count().label("total"),
+        func.count().filter(columns.priority >= 65).label("high"),
+        func.count().filter(columns.sla_flag.is_(True), columns.status.in_(["NotResolved", "WorkInProgress"])).label("overdue"),
+        *(func.count().filter(columns.status == name).label(name)
+          for name in ("NotResolved", "WorkInProgress", "AdminVerified", "Completed"))
+    )).mappings().one()
+    return dict(counts)
 
 
 @app.get("/api/complaints/{key}")
@@ -197,9 +230,9 @@ def view_issue(key: str, db: Db, user: Account):
 
 
 @app.get("/api/public")
-def public_issues(db: Db, user: Account):
+def public_issues(db: Db, user: Account, focus: str = ""):
     rows = db.scalars(select(Complaint).where(Complaint.public.is_(True), Complaint.lat.is_not(None),
-        Complaint.lng.is_not(None)).order_by(Complaint.priority.desc()).limit(150))
+        Complaint.lng.is_not(None)).order_by((Complaint.id == focus).desc(), Complaint.priority.desc()).limit(150))
     return [{"id": row.id, "category": row.category, "status": row.status,
              "lat": round(row.lat, 2), "lng": round(row.lng, 2)} for row in rows]
 
@@ -273,6 +306,15 @@ def read_media(key: str, db: Db, user: Account):
             permitted = db.scalar(query_queue(db, user).where(Complaint.id == ev.complaint_id))
             if permitted and (user.role == "admin" or ev.kind == "resolution"):
                 can_read = True
+            if ev.kind == "resolution" and user.role == "citizen":
+                invitation = db.scalar(select(Verification).where(
+                    Verification.complaint_id == ev.complaint_id, Verification.citizen_id == user.id,
+                    Verification.state == "pending", Verification.expires_at > now()))
+                if invitation:
+                    issue = db.get(Complaint, ev.complaint_id)
+                    if issue.status == "AdminVerified" and ev.id in current_resolution(db, issue):
+                        can_read = True
+                        break
         if not can_read:
             bad("Media not found.", 404)
     path = MEDIA_ROOT / row.id
@@ -295,6 +337,32 @@ async def observe(media_id: str, db: Db, user: Account):
                outcome.value | {"source": outcome.metadata}, parent=parent, media=media.id, model=outcome.metadata)
     db.commit()
     return {"ready": True}
+
+
+@app.get("/api/me/providers")
+def active_providers(db: Db, user: Account):
+    return {"audio_mb": config(db)["audio_mb"], "routes": {
+        cap: [{"provider": name, "model": model} for name, model, key, _ in providers.credentials_for(db, cap)[1] if key]
+        for cap in providers.CAPS}}
+
+
+@app.post("/api/dictate")
+async def dictate(db: Db, user: Account, file: UploadFile = File(), language: str = Form(default="")):
+    settings = config(db)
+    if language and language not in settings["languages"].split(","):
+        bad("Select a supported transcription language.", 422)
+    mime = (file.content_type or "").split(";")[0]
+    if mime not in FORMAT_EXT:
+        bad("Unsupported recording format.", 415)
+    limit = settings["audio_mb"] * 1024 * 1024
+    data = await file.read(limit + 1)
+    if not data or len(data) > limit or not signature(mime, data):
+        bad("The recording is empty, invalid or too large.", 422)
+    try:
+        result = await providers.run("asr", recording=(f"voice{FORMAT_EXT[mime]}", data, mime), language=language)
+    except providers.ProviderError:
+        bad("Could not transcribe this recording. Check the speech provider or type your message.", 503)
+    return {"text": result.value["text"]}
 
 
 @app.post("/api/transcribe")
@@ -328,7 +396,7 @@ def conversation(db, user, lock=False):
 @app.get("/api/chat")
 def history(db: Db, user: Account):
     row = db.get(Conversation, user.id)
-    return {"messages": row.messages if row else []}
+    return {"messages": row.messages if row else [], "pending": bool(row and row.pending)}
 
 
 @app.post("/api/chat")
@@ -345,7 +413,7 @@ async def chat(payload: Chat, db: Db, user: Account):
         state = await agent.create_graph(db, user, convo).ainvoke({"request": payload}, {"recursion_limit": 20})
         convo.pending = state.get("pending")
         result = state["result"]
-    reply = agent.persist_response(db, user, convo, payload.text.strip(), result, payload.media_ids)
+    reply = agent.persist_response(db, user, convo, payload.text.strip(), result, payload.media_ids, restart=payload.restart)
     db.commit()
     return reply
 
@@ -487,10 +555,19 @@ def verifications(db: Db, user: Account):
     else:
         query = query.where(Verification.complaint_id.in_(query_queue(db, user).with_only_columns(Complaint.id)))
     result = []
-    for row in db.scalars(query.order_by(Verification.created_at.desc()).limit(100)):
+    for row in db.scalars(query.order_by(Verification.created_at.desc())):
         issue = db.get(Complaint, row.complaint_id)
         state = "expired" if row.state == "pending" and utc(row.expires_at) <= now() else row.state
-        result.append({"id": row.id, "complaint_id": issue.id, "category": issue.category, "state": state,
+        # Share department repair photos only during the assigned verification window.
+        event = resolution_event(db, issue) if issue.status == "AdminVerified" else None
+        photos = []
+        if event and state == "pending" and row.citizen_id == user.id:
+            photos = list(db.scalars(select(Evidence.media_id).join(Media, Media.id == Evidence.media_id).where(
+                Evidence.complaint_id == issue.id, Evidence.kind == "resolution",
+                Evidence.id.in_(event.evidence_ids), Media.mime.startswith("image/"))))
+        result.append({"department": DEPARTMENTS[issue.department_id], "photos": photos,
+                       "repair_at": event.created_at if event else None,
+                       "id": row.id, "complaint_id": issue.id, "category": issue.category, "state": state,
                        "expires_at": row.expires_at, "lat": round(issue.lat, 2) if issue.lat is not None else None,
                        "lng": round(issue.lng, 2) if issue.lng is not None else None,
                        "assessment": row.assessment if user.role == "admin" or row.citizen_id == user.id else None})
@@ -541,17 +618,37 @@ def preferences(db: Db, user: Account):
 @app.put("/api/preferences")
 def save_preferences(payload: Preferences, db: Db, user: Account):
     require(user, "citizen")
+    if not payload.verify and not payload.nearby:
+        row = db.get(Preference, user.id)
+        if row:
+            db.delete(row)
+        db.commit()
+        return {"ok": True}
+    if payload.lat is None or payload.lng is None:
+        bad("Provide both coordinates for nearby updates.", 422)
     db.merge(Preference(user_id=user.id, **(payload.model_dump() | {"lat": round(payload.lat, 2), "lng": round(payload.lng, 2)})))
     db.commit()
     return {"ok": True}
 
 
 @app.get("/api/notifications")
-def notifications(db: Db, user: Account):
-    rows = db.scalars(select(Notification).where(Notification.user_id == user.id)
-                      .order_by(Notification.created_at.desc()).limit(100))
-    return [{"id": r.id, "message": r.message, "read": r.read, "at": r.created_at,
-             "complaint_id": r.complaint_id, "delivery": "simulated" if DEMO else "in-app"} for r in rows]
+def notifications(db: Db, user: Account, page: int | None = Query(None, ge=1)):
+    query = select(Notification).where(Notification.user_id == user.id)
+    ordered = query.order_by(Notification.created_at.desc(), Notification.id)
+    rows = db.scalars(ordered.limit(100) if page is None else ordered.limit(25).offset((page - 1) * 25))
+    items = []
+    for row in rows:
+        kind, _, ref = row.dedupe.partition(":")
+        target = "map" if kind == "nearby" else "verification" if kind in {"verify", "reminder"} else "complaint"
+        items.append({"id": row.id, "message": row.message, "read": row.read, "at": row.created_at,
+                      "complaint_id": row.complaint_id, "target": target,
+                      "invitation": ref if target == "verification" else None,
+                      "delivery": "simulated" if DEMO else "in-app"})
+    if page is None:
+        return items
+    counts = select(func.count()).select_from(Notification).where(Notification.user_id == user.id)
+    return {"items": items, "total": db.scalar(counts),
+            "unread": db.scalar(counts.where(Notification.read.is_(False)))}
 
 
 @app.post("/api/notifications/read")
@@ -560,6 +657,35 @@ def read_notifications(db: Db, user: Account):
         row.read = True
     db.commit()
     return {"ok": True}
+
+
+@app.get("/api/me/keys")
+def personal_keys(db: Db, user: Account):
+    return {name: bool(db.get(ProviderSetting, providers.personal_id(user.id, name)))
+            for name in providers.PROVIDERS}
+
+
+@app.put("/api/me/keys")
+def update_personal_keys(payload: dict[str, Credential | None], request: Request, db: Db, user: Account):
+    # The local demo is bound to loopback. Never accept remote plaintext writes.
+    local_demo = (DEMO and request.client and request.client.host in {"127.0.0.1", "::1"}
+                  and request.url.hostname in {"localhost", "127.0.0.1", "::1"}
+                  and request.headers.get("origin") == f"http://{request.url.netloc}")
+    if request.url.scheme != "https" and not local_demo:
+        bad("Use HTTPS to save personal keys.", 403)
+    if not payload or not payload.keys() <= providers.PROVIDERS.keys():
+        bad("Choose a supported provider.", 422)
+    for name, credential in payload.items():
+        key_id = providers.personal_id(user.id, name)
+        if credential is None:
+            row = db.get(ProviderSetting, key_id)
+            if row:
+                db.delete(row)
+        else:
+            encrypted = providers.cipher().encrypt(credential.key.encode()).decode()
+            db.merge(ProviderSetting(id=key_id, secret=encrypted))
+    db.commit()
+    return personal_keys(db, user)
 
 
 @app.get("/api/developer")
@@ -625,6 +751,20 @@ def delete_secret(provider: str, db: Db, user: Developer):
 async def test_provider(provider: str, db: Db, user: Developer):
     check_provider(provider)
     key, url = providers.key_and_url(db, provider)
+    return await check_connection(provider, key, url, db, user)
+
+
+@app.post("/api/me/keys/{provider}/test")
+async def test_personal_key(provider: str, db: Db, user: Account):
+    check_provider(provider)
+    row = db.get(ProviderSetting, providers.personal_id(user.id, provider))
+    if not row or not row.secret:
+        bad("Save the key before testing.", 409)
+    key = providers.cipher().decrypt(row.secret.encode()).decode()
+    return await check_connection(provider, key, providers.PROVIDERS[provider][0], db, user)
+
+
+async def check_connection(provider, key, url, db, user):
     if not key:
         bad("Configure a provider key first.", 409)
     try:
@@ -636,6 +776,9 @@ async def test_provider(provider: str, db: Db, user: Developer):
             if not result.get("answers"):
                 raise providers.ProviderError("invalid_response")
             available = [result.get("model", providers.route(db, "jev").model)]
+        elif provider == "openrouter":
+            await providers.request(url + "/key", key, 15)
+            available = []
         else:
             result = await providers.request(url + "/models", key, 15)
             available = [m["id"] for m in result.get("data", []) if "id" in m]

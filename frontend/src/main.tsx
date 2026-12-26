@@ -3,21 +3,29 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Bell, ChartNoAxesColumnIncreasing, CircleCheck, ClipboardList, Clock3, Flag,
-  House, Layers3, ListChecks, LogOut, Map, MapPin, MessageSquareText, Plus, Settings, ShieldCheck, Sparkles, UsersRound } from "lucide-react";
-import { api, categories, date, err, send, statusLabels, type Account, type Invitation, type Issue, type Notice, type PublicIssue, type Status } from "./api";
+  House, Menu, BellRing, CircleUserRound, Layers3, ListChecks, LogOut, Map, MapPin, MessageSquareText, Plus, Settings, ShieldCheck, Sparkles, UsersRound } from "lucide-react";
+import { api, categories, date, err, send, statusLabels, type Page, type Account, type Invitation, type Issue, type Notice, type PublicIssue, type Status } from "./api";
 import { Button } from "./components/ui/button";
-import { CategoryIcon, Empty, Fault, IssueMap, IssueRows, Metric, SectionHead } from "./ui";
-import { ChatPage } from "./chat";
+import { CategoryIcon, Empty, Fault, IssueMap, IssueRows, Metric, SectionHead, Pager, QueryState } from "./ui";
+import { ChatPage, useChatDraft } from "./chat";
 import { IssueDetail } from "./issues";
-import { SettingsPage } from "./settings";
+import { SettingsPage, DeveloperAccess } from "./settings";
+import "@fontsource/poppins/latin-400.css";
+import "@fontsource/poppins/latin-500.css";
+import "@fontsource/poppins/latin-700.css";
 import "./styles.css";
+import "./amal.css";
 
 const queryClient = new QueryClient({defaultOptions: {queries: {retry: false, staleTime: 15000}}});
 const devEmails = {citizen: "citizen@civicdesk.test", admin: "roads@civicdesk.test", volunteer: "volunteer@civicdesk.test"};
+function home(role: Account["role"]) {
+  return role === "admin" ? "/admin/dashboard" : "/citizen/chat";
+}
+
 const citizenNav = [
-  {path: "dashboard", text: "Overview", icon: House}, {path: "chat", text: "Civic assistant", icon: MessageSquareText},
-  {path: "complaints", text: "My complaints", icon: ClipboardList}, {path: "map", text: "Issue map", icon: Map},
-  {path: "verification", text: "Verification", icon: ShieldCheck},
+  {path: "chat", text: "Assistant", icon: MessageSquareText},
+  {path: "settings", text: "Settings", icon: Settings},
+  {path: "complaints", text: "My complaints", icon: ClipboardList},
 ];
 const adminNav = [
   {path: "dashboard", text: "Overview", icon: House}, {path: "complaints", text: "Department queue", icon: ClipboardList},
@@ -26,7 +34,7 @@ const adminNav = [
 ];
 
 function Brand() {
-  return <div className="brand"><span><Layers3 size={22}/></span><div>CivicDesk<small>COMMUNITY WORKSPACE</small></div></div>;
+  return <div className="brand"><span><Layers3 size={22}/></span><div>Amal<small>COMMUNITY WORKSPACE</small></div></div>;
 }
 
 function Login() {
@@ -46,12 +54,12 @@ function Login() {
       const account = await send<Account>(`/auth/${register ? "register" : "login"}`, {email, password, ...(register ? {name} : {})});
       client.removeQueries({predicate: query => query.queryKey[0] !== "account"});
       client.setQueryData(["account"], account);
-      navigate(`/${account.role}/dashboard`, {replace: true});
+      navigate(home(account.role), {replace: true});
     } catch (error) {setError(err(error));}
     finally {setBusy(false);}
   }
   function switchRole(role: "citizen" | "admin") {
-    setIdentity(role); setRegister(false); setEmail(meta.data?.demo ? devEmails[role] : ""); setError("");
+    setPassword(""); setIdentity(role); setRegister(false); setEmail(current => !current || Object.values(devEmails).includes(current) ? (meta.data?.demo ? devEmails[role] : "") : current); setError("");
   }
   return <main className="login-shell">
     <section className="login-cover">
@@ -64,12 +72,11 @@ function Login() {
     <section className="login-side">
       <div className="login-form">
         <div className="mobile-brand"><Brand/></div>
-        {meta.data?.demo && <span className="demo-badge"><i/> Local prototype</span>}
-        <h2>{register ? "Create an account" : "Welcome to CivicDesk"}</h2>
-        <p>{register ? "Create a citizen account to report and track issues." : "Sign in to your community workspace."}</p>
+        <h2>{register ? "Create an account" : "Welcome to Amal"}</h2>
+        <p>{register ? "Create a citizen account to report and track issues." : "Your account determines which workspace opens."}</p>
         <div className="role-switch" aria-label="Sign-in experience">
-          <button type="button" className={identity === "citizen" ? "active" : ""} onClick={() => switchRole("citizen")}><UsersRound size={17}/>Citizen</button>
-          <button type="button" className={identity === "admin" ? "active" : ""} onClick={() => switchRole("admin")}><ShieldCheck size={17}/>Administrator</button>
+          <button type="button" aria-pressed={identity === "citizen"} className={identity === "citizen" ? "active" : ""} onClick={() => switchRole("citizen")}><UsersRound size={17}/>Citizen</button>
+          <button type="button" aria-pressed={identity === "admin"} className={identity === "admin" ? "active" : ""} onClick={() => switchRole("admin")}><ShieldCheck size={17}/>Administrator</button>
         </div>
         <form className="form" onSubmit={e => {e.preventDefault(); void submit();}}>
           {register && <label>Full name<input value={name} onChange={e => setName(e.target.value)} placeholder="Your name" maxLength={100} required autoComplete="name"/></label>}
@@ -79,10 +86,10 @@ function Login() {
           <Fault message={error}/>
           <Button type="submit" disabled={busy}>{busy ? "Please wait…" : register ? "Create account" : "Sign in"}<ArrowRight size={18}/></Button>
         </form>
-        {identity === "citizen" && <div className="login-register">{register ? "Already have an account?" : "New to CivicDesk?"}
-          <button className="text-link" onClick={() => {setRegister(!register); setEmail(""); setError("");}}>{register ? "Sign in" : "Create a citizen account"}</button></div>}
+        {identity === "citizen" && <div className="login-register">{register ? "Already have an account?" : "New to Amal?"}
+          <button className="text-link" onClick={() => {setPassword(""); setRegister(!register); setEmail(""); setError("");}}>{register ? "Sign in" : "Create a citizen account"}</button></div>}
         {meta.data?.demo && !register && <div className="demo-help"><strong>Try a synthetic account</strong><p>Use the password supplied during demo setup.</p>
-          <div>{Object.entries(devEmails).map(([label, account]) => <button key={label} onClick={() => {setEmail(account); setIdentity(label === "admin" ? "admin" : "citizen");}}>{label}</button>)}</div></div>}
+          <div>{Object.entries(devEmails).map(([label, account]) => <button key={label} onClick={() => {setPassword(""); setEmail(account); setIdentity(label === "admin" ? "admin" : "citizen");}}>{label}</button>)}</div></div>}
       </div>
     </section>
   </main>;
@@ -94,10 +101,11 @@ function Shell({user}: {user: Account}) {
   const navigate = useNavigate();
   const admin = user.role === "admin", prefix = `/${user.role}`;
   const nav = admin ? adminNav : citizenNav;
-  const notifications = useQuery({queryKey: ["notifications"], queryFn: () => api<Notice[]>("/notifications"), refetchInterval: 30000});
-  const unread = (notifications.data || []).filter(x => !x.read).length;
-  const pageLabel = [...nav, {path: "notifications", text: "Notifications"}, {path: "developer-settings", text: "Developer settings"}]
-    .find(item => location.pathname === `${prefix}/${item.path}`)?.text || "Overview";
+  const draft = useChatDraft();
+  const [noticePage, setNoticePage] = useState(1);
+  const notifications = useQuery({queryKey: ["notifications", noticePage],
+    queryFn: () => api<Page<Notice> & {unread: number}>(`/notifications?page=${noticePage}`), refetchInterval: 30000});
+  const unread = notifications.data?.unread ?? 0;
   const [logoutError, setLogoutError] = useState("");
   async function logout() {
     try {
@@ -107,64 +115,98 @@ function Shell({user}: {user: Account}) {
       navigate("/login", {replace: true});
     } catch (error) {setLogoutError(err(error));}
   }
-  const initials = user.name.split(" ").slice(0, 2).map(part => part[0]).join("").toUpperCase();
-  return <div className="shell">
-    <aside className="sidebar">
-      <Link className="brand-link" to={`${prefix}/dashboard`}><Brand/></Link>
-      <div className="workspace"><span><Layers3 size={16}/></span><div>{admin ? user.departments[0] || "Department" : "Citizen workspace"}
-        <small>{admin ? "Department administrator" : "Resident portal"}</small></div></div>
+  const [collapsed, setCollapsed] = useState(false);
+  const toggle = <button className="sidebar-toggle" aria-controls="sidebar" aria-expanded={!collapsed}
+    aria-label={collapsed ? "Show sidebar" : "Hide sidebar"} onClick={() => setCollapsed(!collapsed)}>
+    <Menu size={24} strokeWidth={1}/>
+  </button>;
+  return <div className={`shell ${admin ? "department" : "resident"} ${collapsed ? "collapsed" : ""}`}>
+    <aside className="sidebar" id="sidebar">
+      <Link className="amal-brand" to={home(user.role)}><span/>Amal</Link>
+      {toggle}
       <nav aria-label="Workspace navigation">{nav.map(({path, text, icon: Icon}) =>
-        <NavLink to={`${prefix}/${path}`} key={path}><Icon size={19}/><span>{text}</span></NavLink>)}
-        <NavLink to={`${prefix}/notifications`}><Bell size={19}/><span>Notifications</span>{unread > 0 && <small>{unread}</small>}</NavLink>
-        {user.developer && <NavLink to={`${prefix}/developer-settings`}><Settings size={19}/><span>Developer settings</span></NavLink>}
+        <NavLink className={({isActive}) => isActive || (!admin && path === "complaints" && /\/(map|verification)$/.test(location.pathname)) ? "active" : ""} title={text} aria-label={text} to={`${prefix}/${path}`} key={path}><Icon size={19}/><span>{text}</span></NavLink>)}
+        <NavLink title="Notifications" aria-label="Notifications" to={`${prefix}/notifications`}><Bell size={19}/><span>Notifications</span>{unread > 0 && <small>{unread}</small>}</NavLink>
+        {admin && user.developer && <NavLink aria-label="Developer Tools" to={`${prefix}/developer-settings`}><Settings size={19}/><span>Developer Tools</span></NavLink>}
       </nav>
-      <div className="sidebar-bottom">
-        {user.demo && <span className="sidebar-demo"><i/> Local prototype</span>}
-        <div className="account"><span className="avatar">{initials}</span><div><strong>{user.name}</strong><small>{admin ? "Administrator" : "Citizen"}</small></div>
-          <button className="logout" aria-label="Sign out" title="Sign out" onClick={logout}><LogOut size={17}/></button></div>
+      <div className="amal-account">
+        <CircleUserRound size={27}/><span title={user.name}>{user.name.split(" ")[0]}</span>
+        <button aria-label="Sign out" title="Sign out" onClick={logout}><LogOut size={21}/></button>
       </div>
     </aside>
     <div className="main-area">
-      <header className="topbar"><div className="breadcrumb"><span>Workspace</span><span className="breadcrumb-divider">/</span><strong>{pageLabel}</strong></div>
-        <Link className="brand-compact" to={`${prefix}/dashboard`}><Layers3 size={20}/>CivicDesk</Link>
-        <div className="top-actions">
-          <Link className="bell" aria-label={`Notifications, ${unread} unread`} to={`${prefix}/notifications`}><Bell size={20}/>{unread > 0 && <i/>}</Link>
-          <div className="top-avatar" title={user.name}>{initials}</div>
-          <button className="mobile-logout" onClick={logout} aria-label="Sign out"><LogOut size={16}/></button>
-        </div>
+      <header className="topbar">
+        <Link className="amal-brand mobile-brand" to={home(user.role)}><span/>Amal</Link>
+        <Link className="bell" aria-label={notifications.data ? `Notifications, ${unread} unread` : "Notifications"} aria-current={location.pathname.endsWith("/notifications") ? "page" : undefined} to={`${prefix}/notifications`}>
+          <BellRing size={31} fill="white"/>{unread > 0 && <b>{unread}</b>}
+        </Link>
+        <button className="mobile-logout" onClick={logout} aria-label="Sign out"><LogOut size={18}/></button>
       </header>
-      <main className={`content ${pageLabel.includes("assistant") ? "chat-content" : ""}`}>
+      <main className={`content ${location.pathname.endsWith("/chat") ? "chat-content" : ""}`}>
         <Fault message={logoutError}/>
         <Routes>
-          <Route path="dashboard" element={<Dashboard user={user}/>}/>
-          <Route path="chat" element={<ChatPage user={user}/>}/>
+          {admin && <Route path="dashboard" element={<Dashboard user={user}/>}/>}
+          {!admin && <Route path="settings" element={<ResidentSettings user={user}/>}/>}
+          <Route path="chat" element={<ChatPage user={user} draft={draft}/>}/>
           <Route path="complaints" element={<Complaints user={user}/>}/>
-          <Route path="notifications" element={<Notifications user={user} rows={notifications.data} error={notifications.error}/>}/>
+          <Route path="notifications" element={<><QueryState query={notifications}/>{notifications.data && !notifications.error &&
+            <Notifications user={user} rows={notifications.data.items} unread={unread} page={noticePage}
+              total={notifications.data.total} change={setNoticePage}/>}</>}/>
           <Route path="verification" element={<VerificationPage user={user}/>}/>
           {!admin && <Route path="map" element={<PublicMap/>}/>}
           {admin && <Route path="analytics" element={<Analytics/>}/>}
-          {user.developer && <Route path="developer-settings" element={<SettingsPage/>}/>}
-          <Route path="*" element={<Navigate to={`${prefix}/dashboard`} replace/>}/>
+          {user.developer && <Route path="developer-settings" element={<ResidentSettings user={user}/>}/>}
+          <Route path="*" element={<Navigate to={home(user.role)} replace/>}/>
         </Routes>
       </main>
     </div>
     <nav className="mobile-nav" aria-label="Mobile navigation">{nav.map(({path, text, icon: Icon}) =>
-      <NavLink key={path} to={`${prefix}/${path}`}><Icon size={19}/><span>{path === "chat" ? "Chat" : path === "complaints" ? "Complaints" : path === "map" ? "Map" : text}</span></NavLink>)}
-      {user.developer && <NavLink to={`${prefix}/developer-settings`}><Settings size={19}/><span>Settings</span></NavLink>}
+      <NavLink className={({isActive}) => isActive || (!admin && path === "complaints" && ["/citizen/map", "/citizen/verification"].includes(location.pathname)) ? "active" : ""} key={path} to={`${prefix}/${path}`}><Icon size={19}/><span>{path === "chat" ? "Chat" : path === "complaints" ? "Complaints" : path === "map" ? "Map" : text}</span></NavLink>)}
+      {admin && user.developer && <NavLink aria-label="Developer Tools" to={`${prefix}/developer-settings`}><Settings size={19}/><span>Settings</span></NavLink>}
     </nav>
   </div>;
+}
+
+function ResidentSettings({user}: {user: Account}) {
+  const [params] = useSearchParams();
+  return <section className="amal-settings">
+    <h1>Settings</h1>
+    {user.role === "citizen" && <details>
+      <summary>Community preference options</summary>
+      <div className="settings-links">
+        <Link to="/citizen/verification">Community preferences and verification</Link>
+        <Link to="/citizen/map">Issue map</Link>
+        <Link to="/citizen/chat?history=1">Resume conversation</Link>
+        <label>Voice language <select defaultValue={localStorage.getItem("amal-language") || ""}
+          onChange={e => localStorage.setItem("amal-language", e.target.value)}>
+          <option value="">Auto language</option>{user.languages?.map(code =>
+            <option key={code} value={code}>{new Intl.DisplayNames(["en"], {type:"language"}).of(code)}</option>)}
+        </select></label>
+      </div>
+    </details>}
+    <details open={user.role === "admin" || params.get("section") === "developer"}>
+      <summary>Developer Tools</summary>
+      {user.role === "admin" && user.developer ? <SettingsPage embedded/> : <DeveloperAccess/>}
+    </details>
+  </section>;
+}
+
+function useSummary() {
+  return useQuery({queryKey: ["issues", "summary"], queryFn: () => api<Record<string, number>>("/complaint-summary")});
 }
 
 function Dashboard({user}: {user: Account}) {
   const admin = user.role === "admin", prefix = `/${user.role}`;
   const navigate = useNavigate();
   const issues = useQuery({queryKey: ["issues"], queryFn: () => api<Issue[]>("/complaints")});
-  const publicIssues = useQuery({queryKey: ["public"], queryFn: () => api<PublicIssue[]>("/public"), enabled: !admin});
+
   const notifications = useQuery({queryKey: ["notifications"], queryFn: () => api<Notice[]>("/notifications")});
   const rows = issues.data || [];
-  const active = rows.filter(x => x.status === "NotResolved" || x.status === "WorkInProgress").length;
-  const review = rows.filter(x => x.status === "AdminVerified").length;
-  const completed = rows.filter(x => x.status === "Completed").length;
+  const summary = useSummary();
+  if (summary.isPending || summary.error || !summary.data) return <QueryState query={summary}/>;
+  const active = summary.data.NotResolved + summary.data.WorkInProgress;
+  const review = summary.data.AdminVerified;
+  const completed = summary.data.Completed;
   function open(id: string) {navigate(admin ? `${prefix}/complaints?issue=${id}` : `${prefix}/chat?issue=${id}`);}
   return <>
     <div className="page-heading"><div><h1>{admin ? "Department overview" : `Welcome, ${user.name.split(" ")[0]}`}</h1>
@@ -176,12 +218,12 @@ function Dashboard({user}: {user: Account}) {
       <div className="hero-copy"><span className="hero-icon"><Sparkles size={20}/></span>
         <h2>{admin ? "Coordinate through your assistant" : "Report it in a conversation"}</h2>
         <p>{admin ? "Ask about your priority queue, get details on a complaint, or look up work happening nearby." :
-          "Tell CivicDesk what happened. Attach a photo, share a location, and review your report before sending it."}</p>
+          "Tell Amal what happened. Attach a photo, share a location, and review your report before sending it."}</p>
         <Button variant="light" asChild><Link to={`${prefix}/chat`}>{admin ? "Open department chat" : "Start a conversation"}<ArrowRight size={17}/></Link></Button>
       </div>
     </section>
     <div className="metrics">
-      <Metric label={admin ? "Department complaints" : "My complaints"} value={rows.length} detail="All tracked complaints" tone="violet" icon={<ClipboardList size={20}/>}/>
+      <Metric label={admin ? "Department complaints" : "My complaints"} value={summary.data.total} detail="All tracked complaints" tone="violet" icon={<ClipboardList size={20}/>}/>
       <Metric label="Active" value={active} detail="Open or in progress" tone="blue" icon={<Clock3 size={20}/>}/>
       <Metric label="Awaiting verification" value={review} detail="Department evidence submitted" tone="amber" icon={<ShieldCheck size={20}/>}/>
       <Metric label="Completed" value={completed} detail="Verified resolutions" tone="green" icon={<CircleCheck size={20}/>}/>
@@ -189,16 +231,13 @@ function Dashboard({user}: {user: Account}) {
     <div className="dashboard-grid">
       <section className="panel"><SectionHead title={admin ? "Priority queue" : "Recent complaints"}>
         <Link className="text-link" to={`${prefix}/complaints`}>View all <ArrowRight size={15}/></Link></SectionHead>
-        <Fault message={issues.error ? err(issues.error) : undefined}/>
-        {issues.isPending ? <p className="loading">Loading complaints…</p> : <IssueRows issues={rows.slice(0, 5)} admin={admin} onOpen={open}/>}
+        <QueryState query={issues}/>
+        {issues.data && !issues.error && <IssueRows issues={rows.slice(0,5)} admin={admin} onOpen={open}/>}
       </section>
       <section className="panel">
-        <SectionHead title={admin ? "Recent updates" : "Neighborhood map"}>
-          <Link className="text-link" to={`${prefix}/${admin ? "notifications" : "map"}`}>{admin ? "View all" : "Open map"}<ArrowRight size={15}/></Link>
-        </SectionHead>
-        {admin ? <NoticeRows rows={notifications.data?.slice(0, 4)} onOpen={open}/> :
-          <div className="mini-map"><IssueMap issues={publicIssues.data || []} compact/><p><MapPin size={15}/>
-            {publicIssues.data?.length || 0} public issues shared in the prototype</p></div>}
+        <SectionHead title="Recent updates"><Link className="text-link" to="/admin/notifications">View all</Link></SectionHead>
+        <QueryState query={notifications}/>
+        {notifications.data && !notifications.error && <NoticeRows rows={notifications.data.slice(0,4)} onOpen={row => open(row.complaint_id)}/>}
       </section>
     </div>
   </>;
@@ -207,66 +246,80 @@ function Dashboard({user}: {user: Account}) {
 function Complaints({user}: {user: Account}) {
   const [params, set] = useSearchParams();
   const selected = params.get("issue");
-  const [status, setStatus] = useState("");
-  const [category, setCategory] = useState("");
-  const [sort, setSort] = useState("priority");
-  const [days, setDays] = useState("0");
+  const status = params.get("status") || "", category = params.get("category") || "";
+  const sort = params.get("sort") || "priority", days = params.get("days") || "0";
+  const page = Math.max(1, Number(params.get("page")) || 1);
+  function change(name: string, value: string) {
+    const next = new URLSearchParams(params);
+    if (value) next.set(name, value); else next.delete(name);
+    if (name !== "issue" && name !== "page") next.delete("page");
+    set(next);
+  }
   const admin = user.role === "admin";
-  const filters = new URLSearchParams({status, category, sort, days});
-  const issues = useQuery({queryKey: ["issues", filters.toString()], queryFn: () => api<Issue[]>(`/complaints?${filters}`)});
+  const filters = new URLSearchParams({status, category, sort, days, page:String(page)});
+  const issues = useQuery({queryKey: ["issues", filters.toString()], queryFn: () => api<Page<Issue>>(`/complaints?${filters}`)});
   return <>
     <div className="page-heading"><div><h1>{admin ? "Department queue" : "My complaints"}</h1>
       <p>{admin ? "Track and prioritize work assigned to your department." : "Follow your reports from submission through verification."}</p></div>
       {!admin && <Button asChild><Link to="/citizen/chat"><Plus size={18}/>Report an issue</Link></Button>}</div>
+    {!admin && <div className="related-links"><Link to="/citizen/map">Issue map</Link>
+      <Link to="/citizen/verification">Verification and invitations</Link></div>}
     <div className="filters">
-      <label>Status<select value={status} onChange={e => setStatus(e.target.value)}><option value="">All statuses</option>
+      <label>Status<select value={status} onChange={e => change("status", e.target.value)}><option value="">All statuses</option>
         {Object.entries(statusLabels).map(([key,label]) => <option key={key} value={key}>{label}</option>)}</select></label>
-      <label>Category<select value={category} onChange={e => setCategory(e.target.value)}><option value="">All categories</option>
+      <label>Category<select value={category} onChange={e => change("category", e.target.value)}><option value="">All categories</option>
         {Object.entries(categories).map(([key,label]) => <option key={key} value={key}>{label}</option>)}</select></label>
-      <label>Submitted<select value={days} onChange={e => setDays(e.target.value)}><option value="0">Any time</option><option value="7">Past week</option><option value="30">Past month</option></select></label>
-      {admin && <label>Sort by<select value={sort} onChange={e => setSort(e.target.value)}><option value="priority">Highest priority</option><option value="recent">Recent updates</option></select></label>}
+      <label>Submitted<select value={days} onChange={e => change("days", e.target.value)}><option value="0">Any time</option><option value="7">Past week</option><option value="30">Past month</option></select></label>
+      {admin && <label>Sort by<select value={sort} onChange={e => change("sort", e.target.value)}><option value="priority">Highest priority</option><option value="recent">Recent updates</option></select></label>}
     </div>
-    <Fault message={issues.error ? err(issues.error) : undefined}/>
-    <section className="panel"><SectionHead title={`${issues.data?.length ?? 0} complaints`}/>
-      {issues.isPending ? <p className="loading">Loading complaints…</p> :
-        <IssueRows issues={issues.data || []} admin={admin} onOpen={id => set({issue: id})}/>}</section>
-    {selected && <IssueDetail id={selected} admin={admin} readOnly={!admin} onClose={() => set({})}/>}
+    <QueryState query={issues}/>
+    {issues.data && !issues.error && <section className="panel"><SectionHead title={`${issues.data.total} complaints`}/>
+      <IssueRows issues={issues.data.items} admin={admin} onOpen={id => change("issue", id)}/>
+      <Pager page={page} total={issues.data.total} change={n => change("page", String(n))}/></section>}
+    {selected && <IssueDetail id={selected} admin={admin} readOnly={!admin} onClose={() => change("issue", "")}/>}
   </>;
 }
 
 function PublicMap() {
-  const query = useQuery({queryKey: ["public"], queryFn: () => api<PublicIssue[]>("/public")});
+  const [params] = useSearchParams();
+  const focus = params.get("focus") || "";
+  const query = useQuery({queryKey: ["public", focus], queryFn: () => api<PublicIssue[]>("/public?focus=" + encodeURIComponent(focus))});
   return <>
     <div className="page-heading"><div><h1>Issue map</h1><p>Explore reported issues that residents chose to share.</p></div></div>
-    <Fault message={query.error ? err(query.error) : undefined}/>
-    <section className="panel map-panel"><IssueMap issues={query.data || []}/>
+    <Link className="text-link" to="/citizen/complaints">Back to My complaints</Link>
+    <QueryState query={query}/>
+    {focus && query.data && !query.data.some(row => row.id === focus) && <p>This issue is no longer on the public map.</p>}
+    <section className="panel map-panel"><IssueMap focus={focus} issues={query.data || []}/>
       <div className="map-legend">{Object.entries(categories).map(([key, label]) => <span key={key}><CategoryIcon category={key}/>{label}</span>)}</div></section>
   </>;
 }
 
-function NoticeRows({rows, onOpen}: {rows?: Notice[]; onOpen: (id: string) => void}) {
+function NoticeRows({rows, onOpen}: {rows?: Notice[]; onOpen: (row: Notice) => void}) {
   if (!rows?.length) return <Empty title="You’re up to date" text="Complaint and verification updates will appear here."/>;
-  return <div className="notice-rows">{rows.map(row => <button key={row.id} onClick={() => onOpen(row.complaint_id)}>
+  return <div className="notice-rows">{rows.map(row => <button key={row.id} onClick={() => onOpen(row)}>
     <span className="notice-icon"><Bell size={16}/></span><span>{row.message}<small>{date(row.at)} · {row.delivery}</small></span>
     {!row.read && <i aria-label="Unread"/>}</button>)}</div>;
 }
 
-function Notifications({user, rows, error}: {user: Account; rows?: Notice[]; error: unknown}) {
+function Notifications({user, rows, unread, page, total, change}: {user: Account; rows: Notice[];
+  unread: number; page: number; total: number; change: (page: number) => void}) {
   const client = useQueryClient();
   const navigate = useNavigate();
   const [fault, setFault] = useState("");
   return <>
     <div className="page-heading"><div><h1>Notifications</h1><p>Updates about your reports, assignments, and verification requests.</p></div>
-      <Button variant="outline" disabled={!rows?.some(row => !row.read)} onClick={async () => {
+      <Button className="mark-read" disabled={!unread} onClick={async () => {
         try {await send("/notifications/read", {}); await client.invalidateQueries({queryKey: ["notifications"]});}
         catch (error) {setFault(err(error));}
       }}><ListChecks size={17}/>Mark all read</Button></div>
-    <Fault message={fault || (error ? err(error) : undefined)}/>
-    <section className="panel"><NoticeRows rows={rows} onOpen={id => {
-      const row = rows?.find(x => x.complaint_id === id && x.message.startsWith("Community verification requested"));
-      if (row) navigate("/citizen/verification");
+    <Fault message={fault} onDismiss={() => setFault("")}/>
+    <p className="notice-count">{unread} unread across {total} notifications. Mark all read applies to every page.</p>
+    <section className="panel"><NoticeRows rows={rows} onOpen={row => {
+      const id = row.complaint_id;
+      if (row.target === "verification") navigate(`/citizen/chat?verify=${row.invitation}`);
+      else if (row.target === "map") navigate(`/citizen/map?focus=${id}`);
       else if (id) navigate(`/${user.role}/${user.role === "admin" ? "complaints" : "chat"}?issue=${id}`);
-    }}/></section>
+    }}/><Pager page={page} total={total} change={change}/></section>
   </>;
 }
 
@@ -274,7 +327,9 @@ function VerificationPage({user}: {user: Account}) {
   const client = useQueryClient();
   const isAdmin = user.role === "admin";
   const inbox = useQuery({queryKey: ["verification"], queryFn: () => api<Invitation[]>("/verification")});
-  const issues = useQuery({queryKey: ["issues"], queryFn: () => api<Issue[]>("/complaints")});
+  const [page, setPage] = useState(1);
+  const issues = useQuery({queryKey: ["issues", "verification", page],
+    queryFn: () => api<Page<Issue>>(`/complaints?status=AdminVerified&page=${page}`)});
   const prefs = useQuery({queryKey: ["preferences"], queryFn: () => api<{verify: boolean; nearby: boolean; lat: number; lng: number} | null>("/preferences"), enabled: !isAdmin});
   const [verify, setVerify] = useState(false);
   const [nearby, setNearby] = useState(false);
@@ -285,55 +340,62 @@ function VerificationPage({user}: {user: Account}) {
   useEffect(() => {if (prefs.data) {
     setVerify(prefs.data.verify); setNearby(prefs.data.nearby); setLat(String(prefs.data.lat)); setLng(String(prefs.data.lng));
   }}, [prefs.data]);
-  const pending = issues.data?.filter(row => row.status === "AdminVerified") || [];
+  const pending = issues.data?.items || [];
   const navigate = useNavigate();
   return <>
     <div className="page-heading"><div><h1>{isAdmin ? "Verification queue" : "Verification"}</h1>
       <p>{isAdmin ? "Review complaints awaiting confirmation and community outcomes." : "Review department repairs and help verify issues near you."}</p></div></div>
-    <Fault message={inbox.error ? err(inbox.error) : undefined}/>
+    {!isAdmin && <Link className="text-link" to="/citizen/complaints">Back to My complaints</Link>}
     <div className="dashboard-grid verification-grid">
       <div className="stack">
-        <section className="panel"><SectionHead title="Awaiting confirmation"/><IssueRows issues={pending} admin={isAdmin}
-          onOpen={id => navigate(`/${user.role}/${isAdmin ? "complaints" : "chat"}?issue=${id}`)}/></section>
+        <section className="panel"><SectionHead title="Awaiting confirmation"/><QueryState query={issues}/>{issues.data && !issues.error && <><IssueRows issues={pending} admin={isAdmin}
+          onOpen={id => navigate(`/${user.role}/${isAdmin ? "complaints" : "chat"}?issue=${id}`)}/><Pager total={issues.data.total} page={page} change={setPage}/></>}</section>
         <section className="panel"><SectionHead title="Community invitations"/>
-          {!inbox.data?.length ? <Empty title="No invitations yet" text="Community verification invitations will appear here."/> :
+          {inbox.error || inbox.isPending ? <QueryState query={inbox}/> : !inbox.data?.length ? <Empty title="No invitations yet" text="Community verification invitations will appear here."/> :
             <div className="invite-rows">{inbox.data.map(row => <div key={row.id}><CategoryIcon category={row.category}/>
               <div><strong>{categories[row.category]}</strong><small>{row.complaint_id} · {row.state} · {date(row.expires_at)}</small></div>
               {!isAdmin && row.state === "pending" && <Button asChild variant="outline"><Link to={`/citizen/chat?verify=${row.id}`}>Respond in chat</Link></Button>}</div>)}</div>}
         </section>
       </div>
       {!isAdmin && <section className="panel"><SectionHead title="Community preferences"/>
-        <form className="form panel-body" onSubmit={async e => {
+        <QueryState query={prefs}/>
+        {!prefs.isPending && !prefs.error && <form className="form panel-body" onChange={() => setSaved(false)} onSubmit={async e => {
           e.preventDefault(); setProblem(""); setSaved(false);
-          try {await send("/preferences", {verify, nearby, lat: +lat, lng: +lng}, "PUT"); setSaved(true); await client.invalidateQueries({queryKey: ["preferences"]});}
+          try {
+            await send("/preferences", verify || nearby ? {verify, nearby, lat: +lat, lng: +lng} : {verify, nearby}, "PUT");
+            if (!verify && !nearby) {setLat(""); setLng("");}
+            await client.invalidateQueries({queryKey: ["preferences"]});
+            setSaved(true);
+          }
           catch (error) {setProblem(err(error));}
         }}>
           <label className="check"><input type="checkbox" checked={verify} onChange={e => setVerify(e.target.checked)}/>Invite me to verify nearby repairs</label>
           <label className="check"><input type="checkbox" checked={nearby} onChange={e => setNearby(e.target.checked)}/>Notify me of nearby high-priority issues</label>
-          <div className="two-fields"><label>Approximate latitude<input required type="number" step=".01" min="-90" max="90" value={lat} onChange={e => setLat(e.target.value)}/></label>
+          {verify || nearby ? <><div className="two-fields"><label>Approximate latitude<input required type="number" step=".01" min="-90" max="90" value={lat} onChange={e => setLat(e.target.value)}/></label>
             <label>Approximate longitude<input required type="number" step=".01" min="-180" max="180" value={lng} onChange={e => setLng(e.target.value)}/></label></div>
           <Button variant="outline" type="button" onClick={() => {
             if (!navigator.geolocation) return setProblem("Location access is unavailable in this browser.");
-            navigator.geolocation.getCurrentPosition(result => {setLat(result.coords.latitude.toFixed(2)); setLng(result.coords.longitude.toFixed(2));},
+            navigator.geolocation.getCurrentPosition(result => {setSaved(false); setLat(result.coords.latitude.toFixed(2)); setLng(result.coords.longitude.toFixed(2));},
               failure => setProblem(failure.message), {timeout: 12000});
-          }}><MapPin size={16}/>Use approximate location</Button>
+          }}><MapPin size={16}/>Use approximate location</Button></> : <p>Saving with both options off removes your stored coordinates.</p>}
           <Fault message={problem}/><Button>Save preferences</Button>{saved && <span className="text-success">Preferences saved</span>}
-        </form></section>}
+        </form>}</section>}
     </div>
   </>;
 }
 
 function Analytics() {
-  const query = useQuery({queryKey: ["issues"], queryFn: () => api<Issue[]>("/complaints")});
-  const rows = query.data || [];
+  const query = useSummary();
+  if (query.isPending || query.error || !query.data) return <QueryState query={query}/>;
+  const summary = query.data;
   const groups = Object.keys(statusLabels) as Status[];
-  const counts = groups.map(status => rows.filter(row => row.status === status).length);
+  const counts = groups.map(status => summary[status]);
   return <>
     <div className="page-heading"><div><h1>Department analytics</h1><p>Complaint status and service targets for your department.</p></div></div>
-    <Fault message={query.error ? err(query.error) : undefined}/>
-    <div className="metrics three"><Metric label="Department complaints" value={rows.length} detail="Current queue and resolved reports" tone="violet" icon={<ClipboardList size={19}/>}/>
-      <Metric label="High priority" value={rows.filter(x => x.priority >= 65).length} detail="Priority score 65 or higher" tone="amber" icon={<Flag size={19}/>}/>
-      <Metric label="Response target exceeded" value={rows.filter(x => x.sla_flag && ["NotResolved","WorkInProgress"].includes(x.status)).length}
+
+    <div className="metrics three"><Metric label="Department complaints" value={summary.total} detail="Current queue and resolved reports" tone="violet" icon={<ClipboardList size={19}/>}/>
+      <Metric label="High priority" value={summary.high} detail="Priority score 65 or higher" tone="amber" icon={<Flag size={19}/>}/>
+      <Metric label="Response target exceeded" value={summary.overdue}
         detail="Active complaints past target" tone="blue" icon={<Clock3 size={19}/>}/></div>
     <section className="panel chart"><SectionHead title="Complaints by status"/>
       <div className="panel-body">{groups.map((status, index) => <div className="chart-row" key={status}>
@@ -344,14 +406,16 @@ function Analytics() {
 
 function App() {
   const account = useQuery({queryKey: ["account"], queryFn: () => api<Account>("/me"), staleTime: 5 * 60 * 1000});
-  if (account.isPending) return <main className="app-loading"><Layers3 size={28}/><span>Loading CivicDesk…</span></main>;
+  if (account.isPending) return <main className="app-loading"><Layers3 size={28}/><span>Loading Amal…</span></main>;
   return <Routes>
-    <Route path="/login" element={account.data ? <Navigate to={`/${account.data.role}/dashboard`} replace/> : <Login/>}/>
-    <Route path="/citizen/*" element={account.data?.role === "citizen" ? <Shell user={account.data}/> :
+    <Route path="/developer-tools" element={<Navigate replace to={!account.data ? "/login" :
+      account.data.role === "citizen" ? "/citizen/settings?section=developer" : "/admin/developer-settings"}/>}/>
+    <Route path="/login" element={account.data ? <Navigate to={home(account.data.role)} replace/> : <Login/>}/>
+    <Route path="/citizen/*" element={account.data?.role === "citizen" ? <Shell key={account.data.email} user={account.data}/> :
       <Navigate to={account.data ? "/admin/dashboard" : "/login"} replace/>}/>
-    <Route path="/admin/*" element={account.data?.role === "admin" ? <Shell user={account.data}/> :
-      <Navigate to={account.data ? "/citizen/dashboard" : "/login"} replace/>}/>
-    <Route path="*" element={<Navigate to={account.data ? `/${account.data.role}/dashboard` : "/login"} replace/>}/>
+    <Route path="/admin/*" element={account.data?.role === "admin" ? <Shell key={account.data.email} user={account.data}/> :
+      <Navigate to={account.data ? "/citizen/chat" : "/login"} replace/>}/>
+    <Route path="*" element={<Navigate to={account.data ? home(account.data.role) : "/login"} replace/>}/>
   </Routes>;
 }
 

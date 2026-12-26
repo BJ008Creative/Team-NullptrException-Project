@@ -25,7 +25,7 @@ Open [CivicDesk](http://127.0.0.1:8787). The seed command prompts for a demo pas
 | Demo account | Email | What to try |
 | --- | --- | --- |
 | Citizen | `citizen@civicdesk.test` | Report a new pothole, track complaints, and review repair evidence. |
-| Roads administrator with developer permission | `roads@civicdesk.test` | Start work, upload repair evidence, check drainage work on Oak Avenue, and open Developer settings. |
+| Roads administrator with developer permission | `roads@civicdesk.test` | Start work, upload repair evidence, check drainage work on Oak Avenue, and open Developer Tools. |
 | Community volunteer | `volunteer@civicdesk.test` | Respond to a seeded, time-limited verification invitation. |
 | Second citizen | `neighbor@civicdesk.test` | Submit a matching report and see it join the original complaint. |
 | Other administrators | `sanitation@civicdesk.test`, `drainage@civicdesk.test`, `lighting@civicdesk.test`, `parks@civicdesk.test` | Check that each queue is department-scoped. |
@@ -39,21 +39,22 @@ For a quick local demo without Docker, replace `DATABASE_URL` in `.env` with `sq
 3. As Roads administrator, open the queue, start work, and submit a summary with an after-photo. The status becomes **Awaiting verification** (`AdminVerified`).
 4. As a reporter, review the repair in chat. Confirm completion, dispute with a reason, or invite opted-in citizens within the configured distance. An authorised volunteer submits a photo and observation. The human response and assigned policy determine whether to complete or reopen the issue.
 
-The demo can exercise contradictory evidence using an image named `garbage.png` with a pothole description. The demo checks the filename and labels its observation as simulated. Live vision analyses image content. An unconfigured Whisper adapter returns an explicit error, retains the original recording, and allows the citizen to type the description.
+The demo can exercise contradictory evidence using an image named `garbage.png` with a pothole description. The demo checks the filename and labels its observation as simulated. Live vision analyses image content. Dictation checks for a configured speech provider before recording. Cancel discards the clip locally. Stop sends audio for transcription without storing a media object in Amal. Audio deliberately attached as evidence is retained even if transcription fails.
 
 ## AI and configuration
 
 | Capability | Default adapter | Setup |
 | --- | --- | --- |
-| Jev decisions | TypeSafe AI’s Jev over Vercel AI Gateway | Set `AI_GATEWAY_API_KEY` or configure Jev in Developer settings. [Decisions API](https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-decisions) |
+| Jev decisions | TypeSafe AI’s Jev over Vercel AI Gateway | Set `AI_GATEWAY_API_KEY` or configure Jev in Developer Tools. [Decisions API](https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-decisions) |
 | Structured classifier, planner, and conversation | Groq `openai/gpt-oss-120b` | Set `GROQ_API_KEY`. The planner uses bounded, scoped read tools. Explicit preview and evidence actions call deterministic services. [Groq OpenAI compatibility](https://console.groq.com/docs/openai) |
-| ASR | Groq `whisper-large-v3-turbo` | Set `GROQ_API_KEY` and select the language or auto-detect. The browser sends short standalone recording segments and appends each completed transcript into the editable message box. [Groq speech-to-text](https://console.groq.com/docs/speech-to-text) |
-| Vision and image comparison | Groq `qwen/qwen3.8-27b` | Set `GROQ_API_KEY` and verify availability using Test connection. Uploads that include audio and an image pre-process the independent calls concurrently. [Groq vision](https://console.groq.com/docs/vision) |
+| ASR | Groq `whisper-large-v3-turbo` | Set `GROQ_API_KEY` and select the language or auto-detect. Stopping dictation uploads one recording for transcription and inserts editable text. Only manually attached files appear as evidence. [Groq speech-to-text](https://console.groq.com/docs/speech-to-text) |
+| Vision and image comparison | Groq `qwen/qwen3.8-27b` | Set `GROQ_API_KEY` and verify availability using Test connection. The composer shows upload and analysis progress for each file. [Groq vision](https://console.groq.com/docs/vision) |
+| Additional chat provider | OpenRouter | Set `OPENROUTER_API_KEY` or save a key in Developer Tools over HTTPS. Select OpenRouter in Models for the desired capability. |
 | Alternate adapter and optional embeddings | OpenAI | Set `OPENAI_API_KEY` and choose a compatible model if desired. Default policy retrieval uses local lexical ranking with section citations. Embeddings are configurable but unused by this retrieval path. |
 
 Jev evaluates a normalized, provenance-labelled state. On a retryable failure, the router tries the configured structured classifier or other compatible fallback. The application uses a deterministic emergency classifier when those services are unavailable. The model call log records provider, model, duration, fallback, outcome and token usage where reported. The developer connection test fetches current model availability. The adapter catalog enforces known modality and operation compatibility. Provider URLs come from the supported adapters.
 
-Use `SETTINGS_ENCRYPTION_KEY` for database-stored provider keys. Generate it with `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`. Credential writes require HTTPS even in demo mode, so a loopback HTTP demo can configure keys through server environment variables. Keys are encrypted at rest and masked on reads. Settings access is a flag on a provisioned administrator.
+Use `SETTINGS_ENCRYPTION_KEY` for database-stored provider keys. Generate it with `python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())'`. Shared credentials require developer access and HTTPS. Signed-in residents can save personal keys in Settings under Developer Tools. These keys take precedence for compatible requests from the same account. Personal keys require HTTPS except in the local demo with a same-origin loopback connection. Keys are encrypted at rest and only their configured status is returned. Anyone using the same demo account can use its saved keys.
 
 ### Environment variables
 

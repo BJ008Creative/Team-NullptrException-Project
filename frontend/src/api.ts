@@ -10,12 +10,14 @@ export type Media = {id: string; name: string; mime: string};
 export type Detail = Issue & {evidence: {id: string; media_id: string; kind: string; name: string; mime: string}[];
   timeline: {status: Status; previous: Status | null; reason: string; at: string}[]};
 export type PublicIssue = Pick<Issue, "id" | "category" | "status"> & {lat: number; lng: number};
-export type Notice = {id: string; message: string; read: boolean; at: string; complaint_id: string; delivery: string};
-export type Invitation = {id: string; complaint_id: string; category: string; state: string; expires_at: string;
+export type Page<T> = {items: T[]; total: number};
+export type ProviderInfo = {audio_mb: number; routes: Record<string, {provider: string; model: string}[]>};
+export type Notice = {target: "verification" | "map" | "complaint"; invitation?: string;id: string; message: string; read: boolean; at: string; complaint_id: string; delivery: string};
+export type Invitation = {department: string; photos: string[]; repair_at: string | null;id: string; complaint_id: string; category: string; state: string; expires_at: string;
   lat: number | null; lng: number | null};
 export type Place = {label: string; lat: number | null; lng: number | null};
 export type Preview = {id: string; description: string; location: string; department: string; urgency: string; evidence_count: number};
-export type Message = {role: "user" | "assistant"; text: string; at: string; preview?: Preview; submitted?: string;
+export type Message = {restart?: boolean;role: "user" | "assistant"; text: string; at: string; preview?: Preview; submitted?: string;
   needs?: string; items?: Pick<Issue,"id"|"title"|"status"|"department">[];
   sources?: {document: string; section: string; text: string}[]; media_ids?: string[]};
 

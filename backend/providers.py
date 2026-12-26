@@ -3,6 +3,7 @@ import base64
 import json
 import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
 
@@ -13,9 +14,17 @@ from pydantic import BaseModel, Field, ValidationError
 from .db import DEMO, ProviderSetting, Session
 from .services import MEDIA_ROOT, audit, bad
 
+account_id: ContextVar[str | None] = ContextVar("account_id", default=None)
+
+
+def personal_id(owner, provider):
+    return f"personal:{owner}:{provider}"
+
+
 PROVIDERS = {
     "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY"),
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
     "jev": ("https://ai-gateway.vercel.sh/v1", "AI_GATEWAY_API_KEY"),
 }
 MODELS = {
@@ -30,6 +39,7 @@ MODELS = {
         "whisper-1": ["audio"], "gpt-4o-mini-transcribe": ["audio"],
         "text-embedding-3-small": ["embedding"], "text-embedding-3-large": ["embedding"],
     },
+    "openrouter": {"openai/gpt-4.1-mini": ["text", "tools", "json"]},
     "jev": {"typesafe-ai/jev": ["decision"], "typesafe-ai/jev-1.14.0": ["decision"]},
 }
 CAPS = {
@@ -161,11 +171,15 @@ def image_part(media):
 
 
 async def invoke(cap, provider, model, key, url, settings, *, messages=None, tools=None,
-                 media=None, language=None, state=None, questions=None, structured=False):
+                 media=None, recording=None, language=None, state=None, questions=None, structured=False):
     if cap == "asr":
         form = {"model": model, "response_format": "json" if model == "gpt-4o-mini-transcribe" else "verbose_json"}
         if language:
             form["language"] = language
+        if recording is not None:
+            raw = await request(url + "/audio/transcriptions", key, settings.timeout, form=form,
+                                files={"file": recording})
+            return Transcript.model_validate(raw).model_dump(), raw.get("usage")
         with (MEDIA_ROOT / media.id).open("rb") as stream:
             raw = await request(url + "/audio/transcriptions", key, settings.timeout, form=form,
                                 files={"file": (media.name, stream, media.mime)})
@@ -196,13 +210,39 @@ async def invoke(cap, provider, model, key, url, settings, *, messages=None, too
     return message, raw.get("usage")
 
 
+def credentials_for(db, cap):
+    settings = route(db, cap)
+    candidates = [(settings.provider, settings.model)]
+    if settings.fallback_enabled:
+        candidates.append((settings.fallback_provider, settings.fallback_model))
+    owner = account_id.get()
+    personal = {}
+    if owner:
+        ids = {personal_id(owner, name): name for name in PROVIDERS}
+        rows = db.query(ProviderSetting).filter(ProviderSetting.id.in_(ids)).all()
+        personal = {ids[row.id]: row.secret for row in rows if row.secret}
+    credentials = []
+    if personal:
+        # Prefer the configured model, then another compatible personal provider.
+        choices = dict(candidates)
+        for name in PROVIDERS:
+            if name not in personal or name in choices:
+                continue
+            model = next((m for m in MODELS[name] if compatible(cap, name, m)), None)
+            if model:
+                choices[name] = model
+        for name, model in choices.items():
+            if name in personal and compatible(cap, name, model):
+                secret = cipher().decrypt(personal[name].encode()).decode()
+                credentials.append((name, model, secret, PROVIDERS[name][0]))
+    if not credentials:
+        credentials = [(p, m, *key_and_url(db, p)) for p, m in candidates if compatible(cap, p, m)]
+    return settings, credentials
+
+
 async def run(cap, **kwargs):
     with Session() as db:
-        settings = route(db, cap)
-        candidates = [(settings.provider, settings.model)]
-        if settings.fallback_enabled:
-            candidates.append((settings.fallback_provider, settings.fallback_model))
-        credentials = [(p, m, *key_and_url(db, p)) for p, m in candidates if compatible(cap, p, m)]
+        settings, credentials = credentials_for(db, cap)
     last = ProviderError("configuration_required", True)
     for index, (provider, model, key, url) in enumerate(credentials):
         fallback = index > 0

@@ -1,18 +1,13 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useLayoutEffect, useEffect, useRef, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
-import { ArrowDown, ArrowRight, ArrowUp, AudioLines, Check, FileImage, LocateFixed, MapPin, MessageSquareText,
-  Mic, Paperclip, Plus, ShieldCheck, Sparkles, Square, X } from "lucide-react";
+import { CircleUserRound, Upload,  ArrowRight, ArrowUp, AudioLines, Check, FileImage, LocateFixed, MapPin, MessageSquareText,
+  Mic, Paperclip, ShieldCheck, Sparkles, Square, X } from "lucide-react";
 import { Button } from "./components/ui/button";
-import { api, categories, err, send, upload, type Account, type Invitation, type Issue, type Media, type Message, type Place, type Preview } from "./api";
-import { Dialog, Fault, IssueRows, SectionHead, StatusTag } from "./ui";
+import { api, categories, err, send, upload, type ProviderInfo, type Account, type Invitation, type Issue, type Media, type Message, type Place, type Preview } from "./api";
+import { Dialog, QueryState, Fault, IssueRows, SectionHead, StatusTag } from "./ui";
 import { IssueDetail, VerificationForm } from "./issues";
 
-const citizenPrompts = [
-  {icon: MessageSquareText, text: "Report an issue", prompt: "I want to report an issue."},
-  {icon: ArrowDown, text: "Track my complaints", prompt: "Show my complaints and their status."},
-  {icon: ShieldCheck, text: "How verification works", prompt: "What are the rules for resolution verification?"},
-];
 const adminPrompts = [
   {icon: MessageSquareText, text: "Show priority queue", prompt: "Show the department priority queue."},
   {icon: MapPin, text: "Check nearby work", prompt: "Check whether other departments have ongoing work."},
@@ -36,7 +31,10 @@ function LocationPicker({value, onSave, onClose}: {value: Place | null; onSave: 
     }, failure => {setError(failure.message); setFinding(false);}, {timeout: 12000});
   }
   return <Dialog title="Share issue location" onClose={onClose}>
-    <form className="form" onSubmit={e => {e.preventDefault(); if (Boolean(lat) !== Boolean(lng)) return setError("Enter both coordinates.");
+    <form className="form" onSubmit={e => {e.preventDefault(); if (Boolean(lat) !== Boolean(lng)) {
+        e.currentTarget.querySelectorAll<HTMLInputElement>("input[type=number]")[lat ? 1 : 0]?.focus();
+        return setError("Enter both coordinates.");
+      }
       onSave({label: label.trim(), lat: lat ? +lat : null, lng: lng ? +lng : null});}}>
       <label>Street or landmark<input required maxLength={250} value={label} onChange={e => setLabel(e.target.value)} placeholder="e.g. Oak Avenue near the library"/></label>
       <Button type="button" variant="outline" onClick={locate} disabled={finding}><LocateFixed size={16}/>{finding ? "Finding location…" : "Use current location"}</Button>
@@ -44,150 +42,301 @@ function LocationPicker({value, onSave, onClose}: {value: Place | null; onSave: 
         <label>Latitude<input type="number" step="any" min="-90" max="90" value={lat} onChange={e => setLat(e.target.value)}/></label>
         <label>Longitude<input type="number" step="any" min="-180" max="180" value={lng} onChange={e => setLng(e.target.value)}/></label>
       </div>
-      <Fault message={error}/><Button type="submit">Attach location</Button>
+      <Fault message={error} onDismiss={() => setError("")}/><Button type="submit">Attach location</Button>
     </form>
   </Dialog>;
 }
 
-export function ChatPage({user}: {user: Account}) {
+function Welcome({speech}: {speech: boolean}) {
+  const greetings = [
+    "Hi, I am Amal, your assistant for all your queries and reports.",
+    speech ? "You can use the mic to speak in your native language." : "Type a question or attach a photo to report a local issue.",
+  ];
+  const [count, setCount] = useState(0);
+  const total = greetings[0].length + greetings[1].length;
+  useEffect(() => {
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let timer: number;
+    let position = 0;
+    function advance() {
+      if (motion.matches) position = total;
+      else position++;
+      setCount(position);
+      if (position < total) timer = window.setTimeout(advance, position === greetings[0].length ? 450 : 32);
+    }
+    advance();
+    return () => window.clearTimeout(timer);
+  }, [total]);
+
+  return <>{greetings.map((line, i) => {
+    const length = count - (i ? greetings[0].length : 0);
+    return length > 0 && <div key={line} className="message intro">
+      <span className="assistant-logo small"/>
+      <div className="bubble"><span className="sr-only">{line}</span>
+        <span aria-hidden="true" className={length < line.length ? "typing" : ""}>{line.slice(0, length)}</span>
+      </div>
+    </div>;
+  })}</>;
+}
+
+function WaitingDots({label}: {label: string}) {
+  return <span className="bubble thinking" role="status" aria-label={label}>
+    <i/><i/><i/>
+  </span>;
+}
+
+function UserAvatar() {
+  return <CircleUserRound className="user-logo" aria-label="You" role="img"/>;
+}
+
+type Transcript = {id: string; text: string};
+type History = {messages: Message[]; pending: boolean};
+
+// Lives in the authenticated shell, not in persistent browser storage.
+export function useChatDraft() {
+  return {
+    text: useState(""), media: useState<Media[]>([]),
+    transcripts: useState<Record<string, Transcript>>({}), place: useState<Place | null>(null),
+    busy: useState(false), pendingAudio: useState(false), uploading: useState(false), error: useState(""),
+    optimistic: useState(""), firstTurn: useState<string | null>(null),
+    startOver: useState(false), failed: useState<File[]>([]), progress: useState(""),
+  };
+}
+
+export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof useChatDraft>}) {
   const client = useQueryClient();
   const [params, setParams] = useSearchParams();
   const issue = params.get("issue");
   const invite = params.get("verify");
   const admin = user.role === "admin";
   const departmentQueue = useQuery({queryKey: ["issues"], queryFn: () => api<Issue[]>("/complaints"), enabled: admin});
-  const history = useQuery({queryKey: ["chat"], queryFn: () => api<{messages: Message[]}>("/chat")});
+  const history = useQuery({queryKey: ["chat"], queryFn: () => api<History>("/chat")});
   const invitations = useQuery({queryKey: ["verification"], queryFn: () => api<Invitation[]>("/verification"), enabled: !!invite});
-  const [text, setText] = useState("");
-  const [media, setMedia] = useState<Media[]>([]);
-  const [transcripts, setTranscripts] = useState<string[]>([]);
-  const [place, setPlace] = useState<Place | null>(null);
+  const [text, setText] = draft.text;
+  const [media, setMedia] = draft.media;
+  const [transcripts, setTranscripts] = draft.transcripts;
+  const [place, setPlace] = draft.place;
   const [picker, setPicker] = useState(false);
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [uploading, setUploading] = useState(false);
+  const [error, setError] = draft.error;
+  const [busy, setBusy] = draft.busy;
+  const [uploading, setUploading] = draft.uploading;
+  const [progress, setProgress] = draft.progress;
+  const [failed, setFailed] = draft.failed;
+  const [startOver, setStartOver] = draft.startOver;
+  const [announcement, setAnnouncement] = useState("");
+  const services = useQuery({queryKey: ["providerInfo"], queryFn: () => api<ProviderInfo>("/me/providers")});
+  const speech = services.data?.routes.asr[0];
+  const [seconds, setSeconds] = useState(0);
+  const [bytes, setBytes] = useState(0);
+  const maxBytes = (services.data?.audio_mb || 1) * 1024 * 1024;
   const [recording, setRecording] = useState(false);
-  const [pendingAudio, setPendingAudio] = useState(0);
-  const [language, setLanguage] = useState("");
+  const [pendingAudio, setPendingAudio] = draft.pendingAudio;
+  const language = localStorage.getItem("amal-language") || "";
   const [disclose, setDisclose] = useState<Record<string, boolean>>({});
-  const [optimistic, setOptimistic] = useState("");
+  const [optimistic, setOptimistic] = draft.optimistic;
   const inputFile = useRef<HTMLInputElement>(null);
   const stream = useRef<MediaStream | null>(null);
   const record = useRef<MediaRecorder | null>(null);
-  const timer = useRef<number | undefined>(undefined);
-  const active = useRef(false);
-  const chunks = useRef(0);
-  const queue = useRef(Promise.resolve());
+  useEffect(() => {
+    if (!recording) return;
+    const interval = window.setInterval(() => setSeconds(value => value + 1), 1000);
+    return () => window.clearInterval(interval);
+  }, [recording]);
+  const mounted = useRef(true);
+  const requestingMic = useRef(false);
   const bottom = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
-  const messages = history.data?.messages || [];
+  useLayoutEffect(() => {
+    const field = composer.current;
+    if (!field) return;
+    function resize() {
+      if (!field) return;
+      field.style.height = "auto";
+      field.style.height = field.scrollHeight + "px";
+      field.style.overflowY = field.scrollHeight > field.clientHeight ? "auto" : "hidden";
+    }
+    resize();
+    let width = field.clientWidth;
+    const observer = new ResizeObserver(() => {
+      if (field.clientWidth !== width) {
+        width = field.clientWidth;
+        resize();
+      }
+    });
+    observer.observe(field.parentElement!);
+    return () => observer.disconnect();
+  }, [text]);
+  // Keep saved reports accessible without filling the welcome screen on startup.
+  const [firstTurn, setFirstTurn] = draft.firstTurn;
+  const saved = history.data?.messages || [];
+  const boundary = saved.reduce((last, row, index) => row.restart ? index : last, 0);
+  const openPreview = saved.slice(boundary).some(row => row.preview && !saved.some(m => m.submitted === row.preview?.id));
+  const resume = admin || params.has("history") || (!firstTurn && !startOver && (history.data?.pending || openPreview));
+  const messages = params.has("history") || admin ? saved : resume ? saved.slice(boundary) : firstTurn ? saved.filter(row => row.at >= firstTurn) : [];
   const greeting = user.name.split(" ")[0];
 
   useEffect(() => {
-    if (messages.length || busy) bottom.current?.scrollIntoView({block: "nearest", behavior: "smooth"});
-  }, [messages.length, busy]);
-  useEffect(() => () => {
-    active.current = false;
-    window.clearTimeout(timer.current);
-    stream.current?.getTracks().forEach(track => track.stop());
+    const panel = bottom.current?.parentElement;
+    if (!panel) return;
+    if (resume && !busy) panel.scrollTop = panel.scrollHeight;
+    else if (messages.length || busy) {
+      const lastPrompt = panel.querySelectorAll<HTMLElement>(".message.user");
+      lastPrompt[lastPrompt.length - 1]?.scrollIntoView({block: "start", behavior: "instant"});
+    }
+  }, [messages.length, busy, resume]);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (record.current) record.current.onstop = null;
+      stream.current?.getTracks().forEach(track => track.stop());
+    };
   }, []);
 
-  async function addFiles(files: FileList | null) {
-    if (!files?.length) return;
+  async function addFiles(files: FileList | File[] | null) {
+    if (!files?.length || uploading || busy) return;
     const selected = Array.from(files).slice(0, Math.max(0, 8 - media.length));
-    setError(selected.length < files.length ? "A message can include up to eight files." : "");
+    setError(selected.length < files.length ? "Eight files maximum. Skipped: " +
+      Array.from(files).slice(selected.length).map(file => file.name).join(", ") : "");
     setUploading(true);
-    const completed = await Promise.allSettled(selected.map(upload));
-    const attached = completed.flatMap(result => result.status === "fulfilled" ? [result.value] : []);
-    setMedia(current => [...current, ...attached]);
-    const failed = completed.find(result => result.status === "rejected");
-    if (failed?.status === "rejected") setError(err(failed.reason));
-    const images = attached.filter(item => item.mime.startsWith("image/"));
-    const audio = attached.filter(item => item.mime.startsWith("audio/"));
-    const tasks = images.map(item => send(`/media/${item.id}/observe`, {}).catch(() => undefined));
-    await Promise.all([...tasks, (async () => {
-      for (const item of audio) {
-        try { await transcribe(item); }
-        catch (error) { setError(err(error)); }
+    setFailed([]);
+    try {
+      for (const file of selected) {
+        setProgress("Uploading " + file.name);
+        let item: Media;
+        try { item = await upload(file); }
+        catch (reason) {
+          setFailed(list => [...list, file]);
+          setError(err(reason));
+          continue;
+        }
+        setMedia(current => [...current, item]);
+        try {
+          if (item.mime.startsWith("image/")) {
+            setProgress("Analysing " + file.name);
+            await send(`/media/${item.id}/observe`, {});
+          } else if (speech) {
+            setProgress("Transcribing " + file.name);
+            const body = new FormData();
+            body.append("media_id", item.id);
+            body.append("language", language);
+            const result = await api<Transcript>("/transcribe", {method: "POST", body});
+            setText(current => [current.trimEnd(), result.text.trim()].filter(Boolean).join(" "));
+            setTranscripts(current => ({...current, [item.id]: result}));
+          } else setError("Audio attached without a transcript. Type a description or set up speech in Developer Tools.");
+        } catch (reason) { setError(item.name + " attached. " + err(reason) + " Remove and reattach to retry."); }
       }
-    })()]);
-    setUploading(false);
+    } finally { setUploading(false); setProgress(""); }
   }
 
-  async function transcribe(item: Media) {
-    const body = new FormData();
-    body.append("media_id", item.id);
-    body.append("language", language);
-    const result = await api<{id: string; text: string}>("/transcribe", {method: "POST", body});
-    setText(current => current.trimEnd() + (current.trim() ? " " : "") + result.text.trim());
-    setTranscripts(current => [...current, result.id]);
+  function removeFile(item: Media) {
+    const transcript = transcripts[item.id];
+    if (transcript && text.includes(transcript.text.trim()) &&
+        window.confirm("Remove the transcript from the message too? Cancel keeps the text.")) {
+      const index = text.lastIndexOf(transcript.text.trim());
+      setText((text.slice(0, index) + text.slice(index + transcript.text.trim().length)).trim());
+    }
+    setTranscripts(current => {
+      const next = {...current};
+      delete next[item.id];
+      return next;
+    });
+    setMedia(list => list.filter(x => x.id !== item.id));
   }
 
-  function stopRecording() {
-    active.current = false;
-    window.clearTimeout(timer.current);
-    if (record.current?.state === "recording") record.current.stop();
-    else stream.current?.getTracks().forEach(track => track.stop());
+  function cancelRecording() {
+    if (record.current) record.current.onstop = null;
+    stopRecording();
     setRecording(false);
   }
 
-  function recordSegment() {
-    if (!stream.current || !active.current) return;
-    const mime = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus"].find(MediaRecorder.isTypeSupported);
-    const current = new MediaRecorder(stream.current, mime ? {mimeType: mime} : undefined);
-    record.current = current;
-    const parts: Blob[] = [];
-    current.ondataavailable = e => { if (e.data.size) parts.push(e.data); };
-    current.onstop = () => {
-      if (parts.length) {
-        const type = current.mimeType.split(";")[0];
-        const extension = type.endsWith("mp4") ? "m4a" : type.endsWith("ogg") ? "ogg" : "webm";
-        const file = new File(parts, `voice-segment-${++chunks.current}.${extension}`, {type});
-        setPendingAudio(count => count + 1);
-        queue.current = queue.current.then(async () => {
-          try {
-            const item = await upload(file);
-            setMedia(items => [...items, item]);
-            await transcribe(item);
-          } catch (error) {setError(err(error));}
-          finally {setPendingAudio(count => count - 1);}
-        });
-      }
-      if (active.current && chunks.current < 8 - media.length) recordSegment();
-      else {
-        active.current = false;
-        stream.current?.getTracks().forEach(track => track.stop());
-        setRecording(false);
-      }
-    };
-    current.start();
-    timer.current = window.setTimeout(() => {if (current.state === "recording") current.stop();}, 5500);
+  function stopRecording() {
+    if (record.current?.state === "recording") record.current.stop();
+    stream.current?.getTracks().forEach(track => track.stop());
   }
 
   async function microphone() {
     if (recording) return stopRecording();
-    if (!navigator.mediaDevices || typeof MediaRecorder === "undefined") return setError("Microphone capture is unavailable. Upload an audio file instead.");
-    if (media.length === 8) return setError("Remove an attachment before recording more audio.");
+    if (requestingMic.current || pendingAudio || busy) return;
+    if (!speech || services.error) return setError("Set up speech in Developer Tools or type your message.");
+    setSeconds(0);
+    setBytes(0);
+    if (!navigator.mediaDevices || typeof MediaRecorder === "undefined") {
+      return setError("This browser does not support microphone recording.");
+    }
+    requestingMic.current = true;
+    setError("");
     try {
-      setError("");
-      stream.current = await navigator.mediaDevices.getUserMedia({audio: true});
-      active.current = true;
-      chunks.current = 0;
+      const input = await navigator.mediaDevices.getUserMedia({audio: true});
+      if (!mounted.current) {
+        input.getTracks().forEach(track => track.stop());
+        return;
+      }
+      stream.current = input;
+      const mime = ["audio/webm;codecs=opus", "audio/mp4", "audio/ogg;codecs=opus"]
+        .find(type => MediaRecorder.isTypeSupported(type));
+      const current = new MediaRecorder(input, mime ? {mimeType: mime} : undefined);
+      record.current = current;
+      const parts: Blob[] = [];
+      let size = 0;
+      current.ondataavailable = e => {
+        if (!e.data.size) return;
+        parts.push(e.data);
+        size += e.data.size;
+        setBytes(size);
+        if (size >= maxBytes * .93 && current.state === "recording") current.stop();
+      };
+      current.onstop = async () => {
+        input.getTracks().forEach(track => track.stop());
+        setRecording(false);
+        setPendingAudio(true);
+        try {
+          if (!parts.length) throw new Error("No audio recorded. Try again.");
+          const type = current.mimeType.split(";")[0];
+          const extension = type.endsWith("mp4") ? "m4a" : type.endsWith("ogg") ? "ogg" : "webm";
+          if (size > maxBytes) throw new Error("Recording exceeded the size limit. Try a shorter message.");
+          const body = new FormData();
+          body.append("file", new Blob(parts, {type}), `voice.${extension}`);
+          body.append("language", language);
+          const result = await api<{text: string}>("/dictate", {method: "POST", body});
+          if (!result.text.trim()) throw new Error("No speech detected. Try again or type your message.");
+          setText(current => [current.trimEnd(), result.text.trim()].filter(Boolean).join(" "));
+        } catch (error) {
+          setError(err(error));
+        } finally {
+          setPendingAudio(false);
+          composer.current?.focus();
+        }
+      };
+      current.start(500);
       setRecording(true);
-      recordSegment();
-    } catch (error) {setError(err(error)); stopRecording();}
+    } catch (error) {
+      stream.current?.getTracks().forEach(track => track.stop());
+      setError(err(error));
+    } finally {
+      requestingMic.current = false;
+    }
   }
 
   async function turn(value = text, options: {text_only?: boolean; restart?: boolean} = {}) {
-    if (busy || recording || pendingAudio || uploading) return;
+    if (busy || recording || pendingAudio || uploading || text.length > 4000 || !history.data || history.error) return;
     const outgoing = value.trim();
+    setAnnouncement("");
     if (!outgoing && !media.length && !place && !options.text_only && !options.restart) return;
     setBusy(true); setOptimistic(outgoing || (options.text_only ? "Continue with text only" : options.restart ? "Start a new report" : "Shared evidence"));
     setError("");
     try {
-      await send<Message>("/chat", {text: outgoing, media_ids: media.map(x => x.id), transcripts, place, ...options});
-      setText(""); setMedia([]); setTranscripts([]); setPlace(null);
+      const fresh = !resume && !firstTurn;
+      const reply = await send<Message>("/chat", {restart: fresh, text: outgoing, media_ids: media.map(x => x.id),
+        transcripts: media.flatMap(item => transcripts[item.id] ? [transcripts[item.id].id] : []), place, ...options});
+      setAnnouncement(reply.text);
+      setText(""); setMedia([]); setTranscripts({}); setPlace(null); setFailed([]);
       await client.invalidateQueries({queryKey: ["chat"]});
+      if (fresh) {
+        const updated = client.getQueryData<{messages: Message[]}>(["chat"]);
+        setFirstTurn(updated?.messages.at(-2)?.at ?? null);
+        setStartOver(false);
+      }
     } catch (error) {setError(err(error));}
     finally {setBusy(false); setOptimistic("");}
   }
@@ -195,33 +344,44 @@ export function ChatPage({user}: {user: Account}) {
   async function approve(preview: Preview) {
     setBusy(true); setError("");
     try {
-      await send("/chat/approve", {draft_id: preview.id, approved: true, public: !!disclose[preview.id]});
+      const reply = await send<Message>("/chat/approve", {draft_id: preview.id, approved: true, public: !!disclose[preview.id]});
+      setAnnouncement(reply.text);
       await client.invalidateQueries();
     } catch (error) {setError(err(error));}
     finally {setBusy(false);}
   }
 
-  const sendReady = !!(text.trim() || media.length || place) && !busy && !recording && !pendingAudio && !uploading;
+  const sendReady = !!history.data && !history.error && text.length <= 4000 && !!(text.trim() || media.length || place) && !busy && !recording && !pendingAudio && !uploading;
   const activeInvitation = invitations.data?.find(row => row.id === invite);
-  const latestPreview = [...messages].reverse().find(row => row.role === "assistant")?.preview?.id;
-  function dismiss() {setParams({});}
+  const latestPreview = [...messages].reverse().find(row => row.preview && !messages.some(m => m.submitted === row.preview?.id))?.preview?.id;
+  function dismiss() {
+    const next = new URLSearchParams(params);
+    next.delete("issue"); next.delete("verify");
+    setParams(next, {replace:true});
+  }
+  function startFresh() {
+    if (!window.confirm("Start over? Your next message will begin a new report. Previous messages remain in history.")) return;
+    setFirstTurn(null); setStartOver(true); setParams({});
+    setText(""); setMedia([]); setPlace(null); setTranscripts({}); setFailed([]); setError(""); setAnnouncement("");
+  }
   return <section className="chat-wrap">
-    <div className="page-heading chat-title"><div><h1>{admin ? "Department assistant" : "Civic assistant"}</h1>
-      <p>{admin ? "Look up complaints, review your queue, and coordinate work." : "Report a local issue, track progress, or ask a question."}</p></div>
-      {!admin && messages.length > 0 && <Button variant="outline" disabled={busy} onClick={() => {
-        setMedia([]); setText(""); setPlace(null); setTranscripts([]);
-        setBusy(true); setError("");
-        send("/chat", {restart: true}).then(() => client.invalidateQueries({queryKey: ["chat"]}))
-          .catch(error => setError(err(error))).finally(() => setBusy(false));
-      }}><Plus size={16}/>New report</Button>}</div>
+    {admin && <div className="page-heading chat-title"><div>
+      <h1>Department assistant</h1>
+      <p>Look up complaints, review your queue, and coordinate work.</p>
+    </div></div>}
     <div className={`chat-layout ${admin ? "with-queue" : ""}`}>
     <div className="chat-panel">
       <div className="chat-scroll">
-        {history.isPending && <p className="loading">Loading conversation…</p>}
-        {history.isError && <Fault message={err(history.error)}/>}
-        {!messages.length && !history.isPending && <div className="chat-welcome"><span className="assistant-logo"><Sparkles size={28}/></span>
+        <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
+        <QueryState query={history}/>
+        {!admin && !resume && !firstTurn && history.data && !history.error && !busy && !services.isPending && <Welcome speech={!!speech}/>}
+        {!admin && !!saved.length && !busy && <div className="thread-tools">
+          {!params.has("history") && <Link to="?history=1" onClick={() => {setStartOver(false); setFirstTurn(null);}}>{resume || firstTurn ? "View history" : "Resume conversation"}</Link>}
+          {(resume || firstTurn) && <button type="button" disabled={uploading || recording || pendingAudio} onClick={startFresh}>Start over</button>}
+        </div>}
+        {admin && !messages.length && !history.isPending && <div className="chat-welcome"><span className="assistant-logo"><Sparkles size={28}/></span>
           <h2>How can I help, {greeting}?</h2>
-          <div className="suggestions">{(admin ? adminPrompts : citizenPrompts).map(({icon: Icon, text, prompt}) =>
+          <div className="suggestions">{adminPrompts.map(({icon: Icon, text, prompt}) =>
             <button key={text} onClick={() => turn(prompt)} disabled={busy}><Icon size={17}/>{text}<ArrowRight size={14}/></button>)}</div></div>}
         {messages.map((message, index) => {
           const preview = message.preview;
@@ -230,7 +390,7 @@ export function ChatPage({user}: {user: Account}) {
             {message.role === "assistant" && <span className="assistant-logo small"><Sparkles size={17}/></span>}
             <div className="message-content">
               <div className="bubble">{message.text || (message.media_ids?.length ? "Shared evidence" : "Shared location")}
-                {!!message.media_ids?.length && <small><Paperclip size={13}/> {message.media_ids.length} attachment(s)</small>}</div>
+                {!!message.media_ids?.length && <small><Paperclip size={13}/> {message.media_ids.length} attachment{message.media_ids.length === 1 ? "" : "s"}</small>}</div>
               {preview && <article className="preview">
                 <h3><ShieldCheck size={19}/> Complaint preview</h3><p>{preview.description}</p>
                 <dl><div><dt>Location</dt><dd>{preview.location}</dd></div><div><dt>Department</dt><dd>{preview.department}</dd></div>
@@ -240,46 +400,60 @@ export function ChatPage({user}: {user: Account}) {
                     onChange={e => setDisclose(current => ({...current, [preview.id]: e.target.checked}))}/> Show the approximate issue on the public map</label>
                   <Button disabled={busy} onClick={() => approve(preview)}><Check size={16}/>Approve and submit</Button></>}
               </article>}
-              {message.needs === "location" && index === messages.length - 1 && <Button variant="outline" onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
+              {message.needs === "location" && index === messages.length - 1 && <Button className="share-location" disabled={busy} onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
               {message.needs === "consistency" && index === messages.length - 1 && <Button variant="outline" disabled={busy} onClick={() => turn(text, {text_only: true})}>Continue with text only</Button>}
               {!!message.sources?.length && <div className="source-list">{message.sources.map(source =>
                 <details key={source.section}><summary>{source.section}</summary><p>{source.text}</p><small>{source.document}</small></details>)}</div>}
               {!!message.items?.length && <div className="chat-issues">{message.items.map(item =>
-                <Link to={`?issue=${item.id}`} key={item.id}><span>{item.title || item.id}<small>{item.id} · {item.department}</small></span>
+                <Link to={`?${new URLSearchParams({...Object.fromEntries(params), issue:item.id})}`} key={item.id}><span>{item.title || item.id}<small>{item.id} · {item.department}</small></span>
                   <StatusTag status={item.status}/></Link>)}</div>}
             </div>
+            {message.role === "user" && <UserAvatar/>}
           </div>;
         })}
-        {optimistic && <div className="message user"><div className="bubble">{optimistic}</div></div>}
+        {optimistic && <div className="message user"><div className="bubble">{optimistic}</div><UserAvatar/></div>}
         {busy && <div className="message assistant"><span className="assistant-logo small"><Sparkles size={17}/></span>
-          <div className="bubble thinking" role="status">Working on it…</div></div>}
+          <WaitingDots label="Amal is preparing a reply"/></div>}
         <div ref={bottom}/>
       </div>
       <form className="composer" onSubmit={(e: FormEvent) => {e.preventDefault(); void turn();}}>
-        <Fault message={error}/>
+        {(recording || pendingAudio) && <div className="voice-card">
+          <span className="assistant-logo small"/>
+          <div>{recording ? <>{seconds}s · {Math.ceil(bytes / 1024)} KB / {services.data?.audio_mb} MB
+            <small>Stop sends audio to {speech?.provider} for transcription. Amal does not save this clip.</small>
+            <button type="button" className="text-link" onClick={cancelRecording}>Cancel recording</button>
+          </> : "Transcribing audio"}</div>
+          {recording
+            ? <button type="button" className="voice-stop" aria-label="Stop and transcribe" onClick={stopRecording}>
+                <Square size={15} fill="currentColor"/>
+              </button>
+            : <WaitingDots label="Preparing transcript"/>}
+        </div>}
+        <Fault message={error} onDismiss={() => setError("")}/>
+        {error && !speech && error.includes("Developer Tools") && <Link className="text-link" to="/citizen/settings?section=developer">Open Developer Tools</Link>}
+        {uploading && <small role="status">{progress}</small>}
+        {!!failed.length && <div className="upload-errors">Failed: {failed.map(file => file.name).join(", ")}
+          <button type="button" disabled={busy || uploading} onClick={() => addFiles(failed)}>Retry</button>
+          <button type="button" onClick={() => setFailed([])}>Dismiss</button></div>}
+        {text.length >= 3800 && <small role="status">{text.length}/4000 {text.length > 4000 && "Shorten the message before sending."}</small>}
         {(media.length > 0 || place) && <div className="attachments">{media.map(item =>
           <span key={item.id}>{item.mime.startsWith("image/") ? <FileImage size={15}/> : <AudioLines size={15}/>}
-            {item.name}<button type="button" aria-label={`Remove ${item.name}`} onClick={() => setMedia(list => list.filter(x => x.id !== item.id))}><X size={13}/></button></span>)}
-          {place && <span><MapPin size={15}/>{place.label}<button type="button" aria-label="Remove location" onClick={() => setPlace(null)}><X size={13}/></button></span>}
+            {item.name}<button type="button" aria-label={`Remove ${item.name}`} disabled={busy || uploading} onClick={() => removeFile(item)}><X size={13}/></button></span>)}
+          {place && <span><MapPin size={15}/>{place.label}<button type="button" aria-label="Remove location" disabled={busy} onClick={() => setPlace(null)}><X size={13}/></button></span>}
         </div>}
-        <textarea ref={composer} rows={2} maxLength={4000} value={text} onChange={e => setText(e.target.value)}
+        <textarea ref={composer} rows={2} readOnly={busy} aria-invalid={text.length > 4000} value={text} onChange={e => setText(e.target.value)}
           onKeyDown={e => {if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && sendReady) {e.preventDefault(); void turn();}}}
-          aria-label="Message" placeholder={admin ? "Ask about a complaint or department work…" : "Describe an issue or ask a question…"}/>
+          aria-label="Message" placeholder={admin ? "Ask about a complaint or department work…" : "Type or Speak out your query"}/>
         <div className="composer-actions">
           <div>
             <input type="file" ref={inputFile} accept="image/jpeg,image/png,image/webp,audio/*" multiple hidden
               onChange={e => {void addFiles(e.target.files); e.target.value = "";}}/>
             {!admin && <>
-              <Button type="button" variant="ghost" aria-label="Attach photo or audio" title="Attach photo or audio" disabled={uploading || recording || !!pendingAudio} onClick={() => inputFile.current?.click()}><Paperclip size={19}/></Button>
+              <Button type="button" variant="ghost" aria-label="Attach photo or audio" title="Attach photo or audio" disabled={busy || uploading || recording || !!pendingAudio} onClick={() => inputFile.current?.click()}><Upload size={17}/></Button>
               <Button type="button" variant="ghost" aria-label={recording ? "Stop recording" : "Record voice"} className={recording ? "recording" : ""}
-                disabled={uploading || (!recording && !!pendingAudio)} onClick={microphone}>{recording ? <Square size={17}/> : <Mic size={19}/>}</Button>
-              <Button type="button" variant="ghost" aria-label="Share location" title="Share location" onClick={() => setPicker(true)}><MapPin size={19}/></Button>
-              <select aria-label="Transcription language" value={language} disabled={recording || !!pendingAudio}
-                onChange={e => setLanguage(e.target.value)}><option value="">Auto language</option>{user.languages?.map(code =>
-                <option value={code} key={code}>{new Intl.DisplayNames(["en"], {type: "language"}).of(code)}</option>)}</select>
+                title={speech ? "Dictate with " + speech.provider : "Speech provider required"} disabled={busy || uploading || pendingAudio || services.isPending} onClick={microphone}>{recording ? <Square size={14} fill="currentColor"/> : <Mic size={19}/>}</Button>
             </>}
           </div>
-          {(recording || pendingAudio > 0) && <small role="status">{recording ? "Recording…" : "Transcribing…"}</small>}
           <Button type="submit" disabled={!sendReady} aria-label="Send message"><ArrowUp size={19}/></Button>
         </div>
       </form>
@@ -292,6 +466,7 @@ export function ChatPage({user}: {user: Account}) {
     {picker && <LocationPicker value={place} onClose={() => setPicker(false)} onSave={next => {setPlace(next); setPicker(false); composer.current?.focus();}}/>}
     {issue && <IssueDetail id={issue} admin={admin} onClose={dismiss}/>}
     {activeInvitation && <VerificationForm invitation={activeInvitation} onClose={dismiss}/>}
-    {invite && !activeInvitation && !invitations.isPending && <Dialog title="Verification invitation" onClose={dismiss}><Fault message="This verification invitation is unavailable."/></Dialog>}
+    {invite && invitations.error && <Dialog title="Verification invitation" onClose={dismiss}><QueryState query={invitations}/></Dialog>}
+    {invite && !activeInvitation && !invitations.error && !invitations.isPending && <Dialog title="Verification invitation" onClose={dismiss}><Fault message="This verification invitation is unavailable."/></Dialog>}
   </section>;
 }
