@@ -1,0 +1,18 @@
+services:
+  database:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: civic
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-civic-local}
+      POSTGRES_DB: civic
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - civic-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U civic"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+volumes:
+  civic-data:

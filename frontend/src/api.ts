@@ -1,0 +1,60 @@
+export type Account = {name: string; email: string; role: "citizen" | "admin"; developer: boolean; demo: boolean; departments: string[]; languages?: string[]};
+export type Status = "NotResolved" | "WorkInProgress" | "AdminVerified" | "Completed";
+export type Issue = {
+  id: string; title: string; description: string; category: string; location: string; department: string;
+  status: Status; priority: number; verification_state: string; reporters: number; updated_at: string;
+  created_at: string; sla_flag: boolean; resolution: string | null; lat: number | null; lng: number | null;
+  priority_reasons: {label: string; points: number}[];
+};
+export type Media = {id: string; name: string; mime: string};
+export type Detail = Issue & {evidence: {id: string; media_id: string; kind: string; name: string; mime: string}[];
+  timeline: {status: Status; previous: Status | null; reason: string; at: string}[]};
+export type PublicIssue = Pick<Issue, "id" | "category" | "status"> & {lat: number; lng: number};
+export type Notice = {id: string; message: string; read: boolean; at: string; complaint_id: string; delivery: string};
+export type Invitation = {id: string; complaint_id: string; category: string; state: string; expires_at: string;
+  lat: number | null; lng: number | null};
+export type Place = {label: string; lat: number | null; lng: number | null};
+export type Preview = {id: string; description: string; location: string; department: string; urgency: string; evidence_count: number};
+export type Message = {role: "user" | "assistant"; text: string; at: string; preview?: Preview; submitted?: string;
+  needs?: string; items?: Pick<Issue,"id"|"title"|"status"|"department">[];
+  sources?: {document: string; section: string; text: string}[]; media_ids?: string[]};
+
+export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers);
+  if (options.body && !(options.body instanceof FormData)) headers.set("Content-Type", "application/json");
+  const response = await fetch("/api" + path, {...options, headers, credentials: "same-origin"});
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(typeof error.detail === "string" ? error.detail :
+      Array.isArray(error.detail) ? error.detail.map((item: {msg: string}) => item.msg).join(" ") : "The request could not be completed.");
+  }
+  return response.json() as Promise<T>;
+}
+
+export function send<T>(path: string, data: unknown, method = "POST", idempotency?: string) {
+  return api<T>(path, {method, body: JSON.stringify(data),
+    headers: idempotency ? {"Idempotency-Key": idempotency} : undefined});
+}
+
+export async function upload(file: File) {
+  const body = new FormData();
+  body.append("file", file);
+  return api<Media>("/media", {method: "POST", body});
+}
+
+export const statusLabels: Record<Status, string> = {
+  NotResolved: "Not resolved", WorkInProgress: "In progress", AdminVerified: "Awaiting verification", Completed: "Completed",
+};
+
+export const categories: Record<string, string> = {
+  roads: "Roads & infrastructure", sanitation: "Sanitation", drainage: "Water & drainage", lighting: "Street lighting", parks: "Parks & green spaces",
+};
+
+export function date(value: string) {
+  const normalized = /(?:Z|[+-]\d\d:\d\d)$/.test(value) ? value : value + "Z";
+  return new Date(normalized).toLocaleDateString(undefined, {month: "short", day: "numeric"});
+}
+
+export function err(error: unknown) {
+  return error instanceof Error ? error.message : "The request failed.";
+}

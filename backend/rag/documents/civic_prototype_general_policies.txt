@@ -1,0 +1,38 @@
+# Eligible complaints
+CivicDesk accepts prototype reports about roads, sanitation, drainage, street lighting and public parks. Use your local emergency services for immediate danger. CivicDesk does not dispatch emergency services.
+
+# Required information
+Describe the problem and give a street, intersection, landmark or approximate map location. Citizens review and explicitly approve a complaint preview before a complaint ID is issued.
+
+# Multimodal input and evidence quality
+Citizens can provide text, editable voice transcripts and optional original photos. Use clear, recent photos of the issue when possible. Remove visible personal information. Provide incident location separately.
+
+# AI limitations
+Models can summarize and flag inconsistent descriptions. AI cannot independently authenticate a photo, determine when or where it was taken, or close a complaint. Citizens can clarify or submit a text-only report.
+
+# Complaint statuses
+Not resolved means new or reopened. Work in progress means the department has started work. Admin verified means the department has submitted repair evidence. Completed means a citizen or an authorised community participant has verified the result under prototype rules.
+
+# Resolution verification
+A reporter can review repair evidence in chat, confirm completion, dispute with a reason, or invite a nearby opted-in community verifier. A volunteer must provide photo evidence and a human observation. A report of an unresolved issue reopens it. Verification invitations expire.
+
+# Duplicate reports
+A substantially similar report at the same or a nearby place joins the original issue. The original complaint ID remains in use. Each independent reporter counts once. All reporters receive status updates and their submissions and evidence are preserved.
+
+# Priority and SLA
+Priority combines severity, independent reports and missed response targets. The default prototype target is 72 hours, and escalation alerts the department and reporters. This target is configurable and carries no guarantee of municipal repair.
+
+# Department permissions
+An administrator sees their authorised department queues. A scoped cross-department lookup reveals ongoing work by area and category while withholding citizen identities, media and messages.
+
+# Community notifications and privacy
+Nearby notifications and community verification are opt-in. Community participants receive approximate coordinates and an issue category. They cannot see reporter contact details, a full residential address, or private chat messages.
+
+# Administrator responsibilities
+Administrators start work or submit a repair summary and after-photo. They can escalate requests with a reason. Official status changes are recorded in the timeline and audit trail.
+
+# Prototype disclosures
+This document describes synthetic prototype operating rules. It does not state municipal law or regulations. Delivery is simulated in prototype mode. For an official policy, consult the relevant local authority.
+
+# General policy questions
+Answers cite relevant sections from this document. When a question is outside the document, state that the prototype policy does not provide the answer. Policy retrieval does not change any account permission.

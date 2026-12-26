@@ -1,0 +1,661 @@
+import asyncio
+import hashlib
+import logging
+import os
+import secrets
+from contextlib import asynccontextmanager
+from datetime import timedelta, timezone
+from typing import Annotated
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from fastapi import Depends, FastAPI, File, Form, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from pwdlib import PasswordHash
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session as OrmSession
+
+from . import agent, approval, providers
+from .db import (
+    DEMO, ROOT, Audit, Complaint, Content, Conversation, Draft, Evidence, LoginSession, Media,
+    Notification, Operation, Preference, ProviderSetting, Session, User, Verification, now,
+)
+from .schemas import Action, Approval, Chat, CommunityResponse, Credential, Login, Preferences, Register, Settings
+from .services import (
+    DEPARTMENTS, MEDIA_ROOT, attach, audit, bad, config, current_resolution, details,
+    evidence_json, get_issue, issue_json, maintenance, media_for, notify_department, provenance,
+    query_queue, request_community, require, resolution_event, scope, submit_draft, transition,
+)
+
+logger = logging.getLogger("civicdesk")
+passwords = PasswordHash.recommended()
+dummy_password = passwords.hash(secrets.token_urlsafe(24))
+COOKIE = "civic_session"
+
+
+async def worker():
+    while True:
+        try:
+            await asyncio.to_thread(run_maintenance)
+        except Exception:
+            logger.exception("Scheduled maintenance failed")
+        await asyncio.sleep(60)
+
+
+def run_maintenance():
+    with Session.begin() as db:
+        maintenance(db)
+
+
+@asynccontextmanager
+async def lifespan(_):
+    MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
+    task = asyncio.create_task(worker())
+    try:
+        yield
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+app = FastAPI(title="CivicDesk API", lifespan=lifespan, docs_url="/api/docs" if DEMO else None,
+              redoc_url=None, openapi_url="/api/openapi.json" if DEMO else None)
+
+
+@app.middleware("http")
+async def protect_browser(request, call_next):
+    if request.url.path.startswith("/api/") and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        origin = request.headers.get("origin")
+        allowed = {request.url.netloc, "localhost:5173", "127.0.0.1:5173"} if DEMO else {request.url.netloc}
+        if origin and (urlsplit(origin).netloc not in allowed or urlsplit(origin).scheme not in {"https", "http"}):
+            return JSONResponse({"detail": "This origin is not authorised."}, 403)
+        if not DEMO and request.url.scheme != "https":
+            return JSONResponse({"detail": "HTTPS is required."}, 403)
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "same-origin"
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def database():
+    with Session() as db:
+        yield db
+
+
+Db = Annotated[OrmSession, Depends(database)]
+
+
+def utc(value):
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def identify(request: Request, db: Db):
+    token = request.cookies.get(COOKIE)
+    if not token:
+        bad("Sign in to continue.", 401)
+    login = db.get(LoginSession, hashlib.sha256(token.encode()).hexdigest())
+    if not login or utc(login.expires) <= now():
+        bad("Your session has expired. Sign in again.", 401)
+    return db.get(User, login.user_id)
+
+
+Account = Annotated[User, Depends(identify)]
+
+
+def developer(user: Account):
+    if user.role != "admin" or not user.developer:
+        bad("Developer configuration permission is required.", 403)
+    return user
+
+
+Developer = Annotated[User, Depends(developer)]
+
+
+def identity(db, user):
+    return {"name": user.name, "email": user.email, "role": user.role, "developer": user.developer,
+            "departments": [DEPARTMENTS[key] for key in db.scalars(scope(db, user))], "demo": DEMO,
+            "languages": config(db)["languages"].split(",")}
+
+
+def session_cookie(db, user, request, response):
+    previous = request.cookies.get(COOKIE)
+    if previous:
+        row = db.get(LoginSession, hashlib.sha256(previous.encode()).hexdigest())
+        if row:
+            db.delete(row)
+    token = secrets.token_urlsafe(32)
+    db.add(LoginSession(id=hashlib.sha256(token.encode()).hexdigest(), user_id=user.id,
+                        expires=now() + timedelta(hours=12)))
+    response.set_cookie(COOKIE, token, httponly=True, secure=not DEMO or request.url.scheme == "https",
+                        samesite="strict", max_age=43200)
+    db.commit()
+    return identity(db, user)
+
+
+@app.get("/api/meta")
+def meta():
+    return {"demo": DEMO, "delivery": "demo simulation" if DEMO else "in-app only"}
+
+
+@app.post("/api/auth/login")
+def login(payload: Login, request: Request, response: Response, db: Db):
+    user = db.scalar(select(User).where(User.email == payload.email.lower()))
+    verified = passwords.verify(payload.password, user.password if user else dummy_password)
+    if not user or not verified:
+        bad("Email or password is incorrect.", 401)
+    return session_cookie(db, user, request, response)
+
+
+@app.post("/api/auth/register", status_code=201)
+def register(payload: Register, request: Request, response: Response, db: Db):
+    if len(payload.password) < 12:
+        bad("Use at least 12 characters for your password.", 422)
+    user = User(name=payload.name, email=payload.email.lower(), password=passwords.hash(payload.password))
+    db.add(user)
+    try:
+        db.flush()
+        return session_cookie(db, user, request, response)
+    except IntegrityError:
+        bad("An account already uses that email.", 409)
+
+
+@app.post("/api/auth/logout")
+def logout(request: Request, response: Response, db: Db, user: Account):
+    row = db.get(LoginSession, hashlib.sha256(request.cookies[COOKIE].encode()).hexdigest())
+    db.delete(row)
+    db.commit()
+    response.delete_cookie(COOKIE)
+    return {"ok": True}
+
+
+@app.get("/api/me")
+def me(db: Db, user: Account):
+    return identity(db, user)
+
+
+@app.get("/api/complaints")
+def list_issues(db: Db, user: Account, status: str = "", category: str = "",
+                sort: str = "priority", days: int = Query(0, ge=0, le=365)):
+    query = query_queue(db, user)
+    if status:
+        query = query.where(Complaint.status == status)
+    if category:
+        query = query.where(Complaint.category == category)
+    if days:
+        query = query.where(Complaint.created_at >= now() - timedelta(days=days))
+    order = (Complaint.updated_at.desc(),) if sort == "recent" or user.role == "citizen" else (
+        Complaint.priority.desc(), Complaint.sla_flag.desc(), Complaint.created_at, Complaint.updated_at.desc())
+    return [issue_json(db, issue) for issue in db.scalars(query.order_by(*order).limit(250))]
+
+
+@app.get("/api/complaints/{key}")
+def view_issue(key: str, db: Db, user: Account):
+    return details(db, user, get_issue(db, user, key))
+
+
+@app.get("/api/public")
+def public_issues(db: Db, user: Account):
+    rows = db.scalars(select(Complaint).where(Complaint.public.is_(True), Complaint.lat.is_not(None),
+        Complaint.lng.is_not(None)).order_by(Complaint.priority.desc()).limit(150))
+    return [{"id": row.id, "category": row.category, "status": row.status,
+             "lat": round(row.lat, 2), "lng": round(row.lng, 2)} for row in rows]
+
+
+MIMES = {"image/jpeg", "image/png", "image/webp", "audio/webm", "audio/wav", "audio/x-wav", "audio/mpeg",
+         "audio/mp4", "audio/ogg", "audio/flac", "video/webm", "video/mp4"}
+FORMAT_EXT = {"audio/webm": ".webm", "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/mpeg": ".mp3",
+              "audio/mp4": ".m4a", "audio/ogg": ".ogg", "audio/flac": ".flac"}
+
+
+def signature(mime, data):
+    if mime == "image/jpeg":
+        return data.startswith(b"\xff\xd8\xff")
+    if mime == "image/png":
+        return data.startswith(b"\x89PNG\r\n\x1a\n")
+    if mime == "image/webp":
+        return data.startswith(b"RIFF") and data[8:12] == b"WEBP"
+    if mime.endswith("webm"):
+        return data.startswith(b"\x1a\x45\xdf\xa3")
+    if mime.endswith("mp4"):
+        return data[4:8] == b"ftyp"
+    if mime.endswith("wav"):
+        return data.startswith(b"RIFF") and data[8:12] == b"WAVE"
+    if mime == "audio/ogg":
+        return data.startswith(b"OggS")
+    if mime == "audio/flac":
+        return data.startswith(b"fLaC")
+    return data.startswith(b"ID3") or (len(data) > 1 and data[0] == 255 and data[1] & 224 == 224)
+
+
+@app.post("/api/media", status_code=201)
+async def upload(db: Db, user: Account, file: UploadFile = File()):
+    mime = (file.content_type or "").split(";")[0]
+    if mime not in MIMES:
+        bad("Use a JPEG, PNG, WebP or supported audio file.", 415)
+    if mime.startswith("video/"):
+        mime = "audio/" + mime.split("/")[1]
+    modality = mime.split("/")[0]
+    cap = config(db)["image_mb" if modality == "image" else "audio_mb"] * 1024 * 1024
+    data = await file.read(cap + 1)
+    if not data or len(data) > cap:
+        bad("Attachment is empty or exceeds the configured size limit.", 413)
+    if not signature(mime, data):
+        bad("The file contents do not match the declared media format.", 415)
+    name = (file.filename or "attachment").split("/")[-1].split("\\")[-1][:230]
+    suffix = FORMAT_EXT.get(mime)
+    if suffix and not name.lower().endswith(suffix):
+        name += suffix
+    item = Media(owner_id=user.id, mime=mime, name=name, size=len(data))
+    db.add(item)
+    db.flush()
+    path = MEDIA_ROOT / item.id
+    path.write_bytes(data)
+    try:
+        provenance(db, user, modality, "user-provided", modality, {"name": name, "mime": mime, "size": len(data)}, media=item.id)
+        db.commit()
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return {"id": item.id, "name": name, "mime": mime}
+
+
+@app.get("/api/media/{key}")
+def read_media(key: str, db: Db, user: Account):
+    row = db.get(Media, key)
+    if not row:
+        bad("Media not found.", 404)
+    if row.owner_id != user.id:
+        can_read = False
+        for ev in db.scalars(select(Evidence).where(Evidence.media_id == key)):
+            permitted = db.scalar(query_queue(db, user).where(Complaint.id == ev.complaint_id))
+            if permitted and (user.role == "admin" or ev.kind == "resolution"):
+                can_read = True
+        if not can_read:
+            bad("Media not found.", 404)
+    path = MEDIA_ROOT / row.id
+    if not path.is_file():
+        bad("Media not found.", 404)
+    return FileResponse(path, media_type=row.mime, filename=row.name, content_disposition_type="inline",
+                        headers={"Cache-Control": "private, no-store"})
+
+
+@app.post("/api/media/{media_id}/observe")
+async def observe(media_id: str, db: Db, user: Account):
+    require(user, "citizen")
+    media = media_for(db, user, [media_id], "image/")[0]
+    try:
+        outcome = await providers.analyse(media)
+    except providers.ProviderError:
+        return {"ready": False}
+    parent = db.scalar(select(Content.id).where(Content.media_id == media.id, Content.kind == "image").limit(1))
+    provenance(db, user, "visual_observation", "AI-generated", "image",
+               outcome.value | {"source": outcome.metadata}, parent=parent, media=media.id, model=outcome.metadata)
+    db.commit()
+    return {"ready": True}
+
+
+@app.post("/api/transcribe")
+async def transcribe(db: Db, user: Account, media_id: str = Form(), language: str = Form(default="")):
+    media = media_for(db, user, [media_id], "audio/")[0]
+    if language and language not in config(db)["languages"].split(","):
+        bad("Select a supported transcription language.", 422)
+    try:
+        outcome = await providers.run("asr", media=media, language=language)
+    except providers.ProviderError as exc:
+        if DEMO and exc.category == "configuration_required":
+            bad("Whisper is unconfigured. Recording was retained. Type your description or configure an ASR provider.", 503)
+        bad("Transcription is temporarily unavailable. Recording was retained.", 503)
+    parent = db.scalar(select(Content.id).where(Content.media_id == media.id, Content.kind == "audio").limit(1))
+    language = outcome.value["language"] or language or None
+    content_id = provenance(db, user, "transcript", "AI-generated", "audio", outcome.value, parent=parent,
+                            media=media.id, model=outcome.metadata, language=language)
+    db.commit()
+    return {**outcome.value, "id": content_id}
+
+
+def conversation(db, user, lock=False):
+    query = select(Conversation).where(Conversation.id == user.id)
+    row = db.scalar(query.with_for_update() if lock else query)
+    if not row:
+        row = Conversation(id=user.id, messages=[])
+        db.add(row)
+    return row
+
+
+@app.get("/api/chat")
+def history(db: Db, user: Account):
+    row = db.get(Conversation, user.id)
+    return {"messages": row.messages if row else []}
+
+
+@app.post("/api/chat")
+async def chat(payload: Chat, db: Db, user: Account):
+    if not (payload.text.strip() or payload.media_ids or payload.place or payload.text_only or payload.restart):
+        bad("Enter a message or add evidence.", 422)
+    # Lock the owning user before opening the conversation, including its first turn.
+    db.scalar(select(User).where(User.id == user.id).with_for_update())
+    convo = conversation(db, user, lock=True)
+    if payload.restart and not payload.text.strip() and not payload.media_ids:
+        convo.pending = None
+        result = {"text": "Tell me about the new issue whenever you’re ready."}
+    else:
+        state = await agent.create_graph(db, user, convo).ainvoke({"request": payload}, {"recursion_limit": 20})
+        convo.pending = state.get("pending")
+        result = state["result"]
+    reply = agent.persist_response(db, user, convo, payload.text.strip(), result, payload.media_ids)
+    db.commit()
+    return reply
+
+
+@app.post("/api/chat/approve")
+def approve(payload: Approval, db: Db, user: Account):
+    require(user, "citizen")
+    db.scalar(select(User).where(User.id == user.id).with_for_update())
+    draft = db.get(Draft, payload.draft_id)
+    if not draft or draft.owner_id != user.id:
+        bad("This preview is unavailable.", 404)
+    replay = bool(draft.complaint_id)
+    if not replay:
+        draft.data = {**draft.data, "public": payload.public}
+        approval.resume(db, "intake", draft.id, "submit")
+    issue, linked = submit_draft(db, user, draft.id)
+    text = (f"Your report was linked to {issue.id}. Your evidence was saved and the issue’s priority was reviewed."
+            if linked else f"Complaint {issue.id} was submitted to {DEPARTMENTS[issue.department_id]}.")
+    result = {"text": text, "items": [agent.slim(issue_json(db, issue))], "submitted": draft.id}
+    reply = agent.persist_response(db, user, conversation(db, user, True), "Approve complaint", result) if not replay else result
+    db.commit()
+    return reply
+
+
+def existing_operation(db, user, request, payload):
+    value = request.headers.get("Idempotency-Key")
+    if value is None:
+        bad("An Idempotency-Key header is required.", 422)
+    try:
+        value = str(UUID(value))
+    except ValueError:
+        bad("Use a UUID idempotency key.", 422)
+    digest = hashlib.sha256((request.url.path + payload.model_dump_json()).encode()).hexdigest()
+    db.scalar(select(User).where(User.id == user.id).with_for_update())
+    row = db.get(Operation, (user.id, value))
+    if row and row.fingerprint != digest:
+        bad("This request key was used for a different action.", 409)
+    return value, digest, row
+
+
+@app.post("/api/complaints/{key}/actions")
+def act(key: str, payload: Action, request: Request, db: Db, user: Account):
+    op, digest, previous = existing_operation(db, user, request, payload)
+    if previous:
+        return previous.result
+    issue = get_issue(db, user, key, True)
+    action, note = payload.action, payload.note.strip()
+    media = media_for(db, user, payload.media_ids)
+    if action in {"start", "resolve", "escalate"}:
+        require(user, "admin")
+        if action == "start":
+            if issue.status != "NotResolved":
+                bad("Only unresolved complaints can start work.", 409)
+            transition(db, user, issue, "WorkInProgress", "The department started work.")
+        elif action == "resolve":
+            if issue.status not in {"NotResolved", "WorkInProgress"}:
+                bad("This complaint is already awaiting verification or completed.", 409)
+            if not note or not any(m.mime.startswith("image/") for m in media):
+                bad("Add a resolution summary and after-photo.", 422)
+            issue.resolution = note
+            evidence = attach(db, issue, media, "resolution")
+            transition(db, user, issue, "AdminVerified", "The department submitted resolution evidence.", evidence)
+            approval.start(db, "resolution", str(resolution_event(db, issue).id))
+            audit(db, user, "resolution_submitted", issue.id, evidence=evidence)
+        else:
+            if not note or issue.status not in {"NotResolved", "WorkInProgress"}:
+                bad("Provide a reason and select an active complaint.", 422)
+            old = issue.priority
+            issue.priority = min(100, old + 10)
+            issue.priority_reasons = [*issue.priority_reasons, {"label": "Department escalation", "points": issue.priority - old}]
+            audit(db, user, "admin_override", issue.id, previous=old, updated=issue.priority, reason=note)
+            transition(db, user, issue, issue.status, "The department escalated this complaint.")
+    else:
+        require(user, "citizen")
+        if action == "evidence":
+            if not media:
+                bad("Attach supporting evidence.", 422)
+            refs = attach(db, issue, media, "follow_up")
+            audit(db, user, "additional_evidence", issue.id, evidence=refs, note=note)
+            notify_department(db, issue, f"Additional evidence was attached to {issue.id}.", f"evidence:{refs[0]}")
+        else:
+            if issue.status != "AdminVerified":
+                bad("This complaint is not awaiting verification.", 409)
+            if action == "confirm":
+                approval.resume(db, "resolution", str(resolution_event(db, issue).id), "confirm")
+                transition(db, user, issue, "Completed", "A reporter confirmed the repair.")
+                audit(db, user, "citizen_confirmed", issue.id)
+            elif action == "dispute":
+                if not note:
+                    bad("Describe what still needs repair.", 422)
+                refs = attach(db, issue, media, "dispute")
+                approval.resume(db, "resolution", str(resolution_event(db, issue).id), "dispute")
+                transition(db, user, issue, "NotResolved", "A reporter disputed the repair.", refs)
+                audit(db, user, "citizen_disputed", issue.id, reason=note, evidence=refs)
+                notify_department(db, issue, f"{issue.id} was reopened after a dispute.", f"dispute:{op}")
+            else:
+                request_community(db, user, issue)
+    result = {"complaint_id": issue.id, "status": issue.status, "verification_state": issue.verification_state}
+    audit(db, user, action, issue.id, **result)
+    if user.role == "citizen":
+        reply = {"text": f"{issue.id} · " + {
+            "confirm": "Repair confirmed. The complaint is complete.", "dispute": "Dispute recorded. The issue was reopened.",
+            "community": "Nearby opted-in citizens were invited to verify the repair.", "evidence": "Evidence was added."
+        }[action], "items": [agent.slim(issue_json(db, issue))]}
+        agent.persist_response(db, user, conversation(db, user, True), action.capitalize(), reply)
+    db.add(Operation(user_id=user.id, id=op, fingerprint=digest, result=result))
+    db.commit()
+    return result
+
+
+@app.get("/api/complaints/{key}/comparison")
+async def image_comparison(key: str, db: Db, user: Account):
+    issue = get_issue(db, user, key)
+    before, after = comparison_media(db, issue)
+    if before and user.role == "citizen" and before.owner_id != user.id:
+        before = None
+    return await providers.compare(before, after)
+
+
+def comparison_media(db, issue):
+    images = db.scalars(select(Evidence).where(Evidence.complaint_id == issue.id).order_by(Evidence.created_at)).all()
+    resolution = set(current_resolution(db, issue))
+    before = after = None
+    for evidence in images:
+        media = db.get(Media, evidence.media_id)
+        if media.mime.startswith("image/"):
+            if evidence.kind == "original" and before is None:
+                before = media
+            elif evidence.id in resolution:
+                after = media
+    return before, after
+
+
+@app.get("/api/verification")
+def verifications(db: Db, user: Account):
+    query = select(Verification)
+    if user.role == "citizen":
+        query = query.where(Verification.citizen_id == user.id)
+    else:
+        query = query.where(Verification.complaint_id.in_(query_queue(db, user).with_only_columns(Complaint.id)))
+    result = []
+    for row in db.scalars(query.order_by(Verification.created_at.desc()).limit(100)):
+        issue = db.get(Complaint, row.complaint_id)
+        state = "expired" if row.state == "pending" and utc(row.expires_at) <= now() else row.state
+        result.append({"id": row.id, "complaint_id": issue.id, "category": issue.category, "state": state,
+                       "expires_at": row.expires_at, "lat": round(issue.lat, 2) if issue.lat is not None else None,
+                       "lng": round(issue.lng, 2) if issue.lng is not None else None,
+                       "assessment": row.assessment if user.role == "admin" or row.citizen_id == user.id else None})
+    return result
+
+
+@app.post("/api/verification/{key}")
+async def submit_verification(key: str, payload: CommunityResponse, request: Request, db: Db, user: Account):
+    require(user, "citizen")
+    op, digest, previous = existing_operation(db, user, request, payload)
+    if previous:
+        return previous.result
+    invitation = db.get(Verification, key)
+    if not invitation or invitation.citizen_id != user.id:
+        bad("Verification invitation not found.", 404)
+    issue = db.scalar(select(Complaint).where(Complaint.id == invitation.complaint_id).with_for_update())
+    db.refresh(invitation)
+    if invitation.state != "pending" or utc(invitation.expires_at) <= now() or issue.status != "AdminVerified":
+        bad("This verification invitation is no longer active.", 409)
+    media = media_for(db, user, payload.media_ids, "image/")
+    before, after = comparison_media(db, issue)
+    assessment = await providers.compare(before, after)
+    field_assessment = await providers.compare(after, media[0]) if after else None
+    invitation.assessment = {"before_after": assessment, "repair_and_field_observation": field_assessment}
+    invitation.feedback = payload.feedback
+    invitation.state = payload.outcome
+    refs = attach(db, issue, media, "community")
+    status = "Completed" if payload.outcome == "fixed" else "NotResolved"
+    approval.resume(db, "resolution", str(resolution_event(db, issue).id), "confirm" if status == "Completed" else "dispute")
+    transition(db, user, issue, status, "A community verifier reported the repair was confirmed." if status == "Completed"
+               else "A community verifier reported that the issue remains.", refs)
+    audit(db, user, "community_response", issue.id, invitation=key, outcome=payload.outcome, evidence=refs)
+    result = {"complaint_id": issue.id, "status": status, "assessment": invitation.assessment}
+    agent.persist_response(db, user, conversation(db, user, True), "Send verification",
+        {"text": f"Your community observation for {issue.id} was recorded."})
+    db.add(Operation(user_id=user.id, id=op, fingerprint=digest, result=result))
+    db.commit()
+    return result
+
+
+@app.get("/api/preferences")
+def preferences(db: Db, user: Account):
+    require(user, "citizen")
+    row = db.get(Preference, user.id)
+    return {key: getattr(row, key) for key in ("verify", "nearby", "lat", "lng")} if row else None
+
+
+@app.put("/api/preferences")
+def save_preferences(payload: Preferences, db: Db, user: Account):
+    require(user, "citizen")
+    db.merge(Preference(user_id=user.id, **(payload.model_dump() | {"lat": round(payload.lat, 2), "lng": round(payload.lng, 2)})))
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/notifications")
+def notifications(db: Db, user: Account):
+    rows = db.scalars(select(Notification).where(Notification.user_id == user.id)
+                      .order_by(Notification.created_at.desc()).limit(100))
+    return [{"id": r.id, "message": r.message, "read": r.read, "at": r.created_at,
+             "complaint_id": r.complaint_id, "delivery": "simulated" if DEMO else "in-app"} for r in rows]
+
+
+@app.post("/api/notifications/read")
+def read_notifications(db: Db, user: Account):
+    for row in db.scalars(select(Notification).where(Notification.user_id == user.id, Notification.read.is_(False))):
+        row.read = True
+    db.commit()
+    return {"ok": True}
+
+
+@app.get("/api/developer")
+def developer_settings(db: Db, user: Developer):
+    health = db.scalars(select(Audit).where(Audit.action.in_(("ai_call", "ai_fallback")))
+                       .order_by(Audit.id.desc()).limit(50))
+    return {"general": config(db), "models": providers.MODELS, "capabilities": providers.CAPS,
+            "routes": {cap: providers.route(db, cap).model_dump() for cap in providers.CAPS},
+            "credentials": {p: {"configured": bool((row := db.get(ProviderSetting, f"key:{p}")) and row.secret or os.getenv(env)),
+                                "stored": bool(row and row.secret), "base_url": url}
+                            for p, (url, env) in providers.PROVIDERS.items()},
+            "health": [{"capability": r.resource, "at": r.at, **r.details} for r in health]}
+
+
+@app.put("/api/developer/general")
+def update_general(payload: Settings, db: Db, user: Developer):
+    db.merge(ProviderSetting(id="general", data=payload.model_dump()))
+    audit(db, user, "settings_updated", "general", fields=list(payload.model_dump()))
+    db.commit()
+    return {"ok": True}
+
+
+@app.put("/api/developer/routes/{cap}")
+def update_route(cap: str, payload: providers.Routing, db: Db, user: Developer):
+    if cap not in providers.CAPS:
+        bad("Unknown capability.", 404)
+    providers.validate_route(cap, payload)
+    db.merge(ProviderSetting(id=f"route:{cap}", data=payload.model_dump()))
+    audit(db, user, "settings_updated", cap, provider=payload.provider, model=payload.model)
+    db.commit()
+    return {"ok": True}
+
+
+def check_provider(provider):
+    if provider not in providers.PROVIDERS:
+        bad("Unknown provider.", 404)
+
+
+@app.put("/api/developer/credentials/{provider}")
+def save_secret(provider: str, payload: Credential, request: Request, db: Db, user: Developer):
+    check_provider(provider)
+    if request.url.scheme != "https":
+        bad("Credential changes require an HTTPS connection.", 403)
+    secret = providers.cipher().encrypt(payload.key.encode()).decode()
+    db.merge(ProviderSetting(id=f"key:{provider}", secret=secret))
+    audit(db, user, "settings_updated", provider, operation="replace_key")
+    db.commit()
+    return {"configured": True, "masked": "••••••••"}
+
+
+@app.delete("/api/developer/credentials/{provider}")
+def delete_secret(provider: str, db: Db, user: Developer):
+    check_provider(provider)
+    row = db.get(ProviderSetting, f"key:{provider}")
+    if row:
+        db.delete(row)
+        audit(db, user, "settings_updated", provider, operation="remove_key")
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/developer/test/{provider}")
+async def test_provider(provider: str, db: Db, user: Developer):
+    check_provider(provider)
+    key, url = providers.key_and_url(db, provider)
+    if not key:
+        bad("Configure a provider key first.", 409)
+    try:
+        if provider == "jev":
+            result = await providers.request(url + "/decisions", key, 15, body={
+                "model": providers.route(db, "jev").model, "input": "A fictional pothole report.",
+                "questions": [{"type": "predicate", "name": "civic", "instructions": "Is this a civic report?"}],
+            })
+            if not result.get("answers"):
+                raise providers.ProviderError("invalid_response")
+            available = [result.get("model", providers.route(db, "jev").model)]
+        else:
+            result = await providers.request(url + "/models", key, 15)
+            available = [m["id"] for m in result.get("data", []) if "id" in m]
+    except providers.ProviderError as exc:
+        bad(f"Provider connection failed ({exc.category}).", 502)
+    audit(db, user, "provider_test", provider, models=len(available))
+    db.commit()
+    return {"connected": True, "models": available, "verified": [m for m in available if m in providers.MODELS[provider]]}
+
+
+DIST = ROOT / "frontend/dist"
+
+
+@app.get("/{path:path}", include_in_schema=False)
+def frontend(path: str):
+    if path == "api" or path.startswith("api/"):
+        bad("API route not found.", 404)
+    if not DIST.is_dir():
+        bad("Build the frontend or use the Vite development server.", 503)
+    candidate = (DIST / path).resolve()
+    if candidate.is_relative_to(DIST) and candidate.is_file():
+        return FileResponse(candidate)
+    return FileResponse(DIST / "index.html")

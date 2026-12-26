@@ -1,0 +1,349 @@
+import asyncio
+import base64
+import json
+import os
+import time
+from dataclasses import dataclass
+from typing import Literal
+
+import httpx
+from cryptography.fernet import Fernet
+from pydantic import BaseModel, Field, ValidationError
+
+from .db import DEMO, ProviderSetting, Session
+from .services import MEDIA_ROOT, audit, bad
+
+PROVIDERS = {
+    "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY"),
+    "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "jev": ("https://ai-gateway.vercel.sh/v1", "AI_GATEWAY_API_KEY"),
+}
+MODELS = {
+    "groq": {
+        "whisper-large-v3-turbo": ["audio"], "whisper-large-v3": ["audio"],
+        "qwen/qwen3.8-27b": ["text", "vision", "json", "tools"],
+        "openai/gpt-oss-120b": ["text", "json", "tools"], "openai/gpt-oss-20b": ["text", "json", "tools"],
+        "llama-3.3-70b-versatile": ["text", "json", "tools"],
+    },
+    "openai": {
+        "gpt-4.1-mini": ["text", "vision", "json", "tools"],
+        "whisper-1": ["audio"], "gpt-4o-mini-transcribe": ["audio"],
+        "text-embedding-3-small": ["embedding"], "text-embedding-3-large": ["embedding"],
+    },
+    "jev": {"typesafe-ai/jev": ["decision"], "typesafe-ai/jev-1.14.0": ["decision"]},
+}
+CAPS = {
+    "planner": "tools", "conversation": "text", "jev": "decision", "classifier": "json",
+    "asr": "audio", "vision": "vision", "comparison": "vision", "embedding": "embedding",
+    "summary": "text",
+}
+GROQ_TEXT = "openai/gpt-oss-120b"
+GROQ_VISION = "qwen/qwen3.8-27b"
+
+
+class Routing(BaseModel):
+    provider: str
+    model: str = Field(max_length=120)
+    fallback_provider: str = ""
+    fallback_model: str = Field(default="", max_length=120)
+    fallback_enabled: bool = False
+    timeout: float = Field(default=20, ge=3, le=60)
+    retries: int = Field(default=1, ge=0, le=2)
+    temperature: float = Field(default=.2, ge=0, le=1)
+    max_tokens: int = Field(default=600, ge=128, le=3200)
+
+
+def default_route(cap):
+    if cap == "jev":
+        return Routing(provider="jev", model="typesafe-ai/jev")
+    if cap == "embedding":
+        return Routing(provider="openai", model="text-embedding-3-small")
+    model = {"vision": GROQ_VISION, "comparison": GROQ_VISION, "asr": "whisper-large-v3-turbo"}.get(cap, GROQ_TEXT)
+    return Routing(provider="groq", model=model)
+
+
+def route(db, cap):
+    row = db.get(ProviderSetting, f"route:{cap}")
+    if row:
+        return Routing.model_validate(row.data)
+    settings = default_route(cap)
+    if cap == "jev":
+        classifier = route(db, "classifier")
+        settings.fallback_enabled = True
+        settings.fallback_provider = classifier.provider
+        settings.fallback_model = classifier.model
+    return settings
+
+
+def compatible(cap, provider, model):
+    need = "json" if cap == "jev" and provider != "jev" else CAPS[cap]
+    return need in MODELS.get(provider, {}).get(model, [])
+
+
+def validate_route(cap, settings):
+    pairs = [(settings.provider, settings.model)]
+    if settings.fallback_enabled:
+        pairs.append((settings.fallback_provider, settings.fallback_model))
+    for provider, model in pairs:
+        if not compatible(cap, provider, model) or (cap == "jev" and provider == settings.provider and provider != "jev"):
+            bad("The selected model has no verified support for this capability.", 422)
+
+
+def cipher():
+    key = os.getenv("SETTINGS_ENCRYPTION_KEY")
+    if not key:
+        bad("Configure SETTINGS_ENCRYPTION_KEY before saving credentials.", 503)
+    try:
+        return Fernet(key.encode())
+    except ValueError:
+        bad("SETTINGS_ENCRYPTION_KEY is invalid.", 503)
+
+
+def key_and_url(db, provider):
+    url, env = PROVIDERS[provider]
+    row = db.get(ProviderSetting, f"key:{provider}")
+    if row and row.secret:
+        return cipher().decrypt(row.secret.encode()).decode(), row.data.get("base_url", url)
+    return os.getenv(env), url
+
+
+class ProviderError(Exception):
+    def __init__(self, category, retryable=False):
+        self.category, self.retryable = category, retryable
+
+
+@dataclass
+class Result:
+    value: object
+    provider: str
+    model: str
+    fallback: bool = False
+
+    @property
+    def metadata(self):
+        return {"provider": self.provider, "model": self.model, "fallback": self.fallback}
+
+
+def log_call(cap, provider, model, began, fallback, error=None, usage=None):
+    with Session.begin() as db:
+        audit(db, None, "ai_fallback" if fallback else "ai_call", cap, provider=provider,
+              model=model, ms=round((time.monotonic() - began) * 1000), success=error is None,
+              fallback=fallback, error=error, usage=usage)
+
+
+async def request(url, key, timeout, *, body=None, form=None, files=None):
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            response = await client.request("POST" if body is not None or files else "GET", url,
+                                            headers={"Authorization": f"Bearer {key}"},
+                                            json=body, data=form, files=files)
+    except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+        raise ProviderError("timeout_or_network", True) from exc
+    if response.status_code >= 300:
+        status = response.status_code
+        try:
+            error = response.json().get("error", {})
+            code = error.get("code") if isinstance(error, dict) else None
+        except (ValueError, AttributeError):
+            code = None
+        if code in {"content_filter", "content_policy_violation", "policy_violation", "safety_block"}:
+            raise ProviderError("policy_rejection")
+        raise ProviderError(f"http_{status}", status in (401, 404, 408, 429) or status >= 500)
+    try:
+        return response.json()
+    except ValueError as exc:
+        raise ProviderError("invalid_response", True) from exc
+
+
+def image_part(media):
+    payload = base64.b64encode((MEDIA_ROOT / media.id).read_bytes()).decode()
+    return {"type": "image_url", "image_url": {"url": f"data:{media.mime};base64,{payload}"}}
+
+
+async def invoke(cap, provider, model, key, url, settings, *, messages=None, tools=None,
+                 media=None, language=None, state=None, questions=None, structured=False):
+    if cap == "asr":
+        form = {"model": model, "response_format": "json" if model == "gpt-4o-mini-transcribe" else "verbose_json"}
+        if language:
+            form["language"] = language
+        with (MEDIA_ROOT / media.id).open("rb") as stream:
+            raw = await request(url + "/audio/transcriptions", key, settings.timeout, form=form,
+                                files={"file": (media.name, stream, media.mime)})
+        return Transcript.model_validate(raw).model_dump(), raw.get("usage")
+    if provider == "jev":
+        raw = await request(url + "/decisions", key, settings.timeout, body={
+            "model": model, "input": json.dumps(state, ensure_ascii=False), "questions": questions
+        })
+        return parse_jev(raw), raw.get("usage")
+    if cap == "embedding":
+        raw = await request(url + "/embeddings", key, settings.timeout, body={"model": model, "input": state})
+        return raw["data"][0]["embedding"], raw.get("usage")
+    body = {"model": model, "messages": messages, "temperature": settings.temperature,
+            "max_completion_tokens": settings.max_tokens}
+    if tools:
+        body["tools"] = tools
+        body["parallel_tool_calls"] = False
+    if structured:
+        body["response_format"] = {"type": "json_object"}
+    raw = await request(url + "/chat/completions", key, settings.timeout, body=body)
+    message = raw["choices"][0]["message"]
+    if structured:
+        value = json.loads(message["content"])
+        schema = {"classifier": Decision, "jev": Decision, "vision": Visual, "comparison": Comparison}.get(cap)
+        return (schema.model_validate(value).model_dump() if schema else value), raw.get("usage")
+    if not isinstance(message, dict) or not (message.get("content") or message.get("tool_calls")):
+        raise ValueError("empty model response")
+    return message, raw.get("usage")
+
+
+async def run(cap, **kwargs):
+    with Session() as db:
+        settings = route(db, cap)
+        candidates = [(settings.provider, settings.model)]
+        if settings.fallback_enabled:
+            candidates.append((settings.fallback_provider, settings.fallback_model))
+        credentials = [(p, m, *key_and_url(db, p)) for p, m in candidates if compatible(cap, p, m)]
+    last = ProviderError("configuration_required", True)
+    for index, (provider, model, key, url) in enumerate(credentials):
+        fallback = index > 0
+        if not key:
+            continue
+        call = kwargs.copy()
+        if cap == "jev" and provider != "jev":
+            call["structured"] = True
+            call["messages"] = [{"role": "system", "content": "Classify this civic request. Return a JSON object matching " +
+                                 json.dumps(Decision.model_json_schema())},
+                                {"role": "user", "content": json.dumps(call["state"], ensure_ascii=False)}]
+        for attempt in range(settings.retries + 1):
+            began = time.monotonic()
+            try:
+                value, usage = await invoke(cap, provider, model, key, url, settings, **call)
+            except (ValueError, TypeError, KeyError, IndexError, ValidationError):
+                last = ProviderError("invalid_response", True)
+            except ProviderError as exc:
+                last = exc
+            else:
+                log_call(cap, provider, model, began, fallback, usage=usage)
+                return Result(value, provider, model, fallback)
+            log_call(cap, provider, model, began, fallback, last.category)
+            if not last.retryable:
+                raise last
+            if attempt < settings.retries and last.category not in {"http_401", "http_403", "http_404", "invalid_response"}:
+                await asyncio.sleep(.3 * (attempt + 1))
+            else:
+                break
+    raise last
+
+
+class Transcript(BaseModel):
+    text: str = Field(min_length=1)
+    language: str | None = None
+
+
+class Visual(BaseModel):
+    observations: list[str]
+    objects: list[str] = Field(default_factory=list)
+    possible_category: Literal["roads", "sanitation", "drainage", "lighting", "parks", "unknown"] = "unknown"
+    image_quality: float = Field(ge=0, le=1)
+    limitations: list[str] = Field(default_factory=list)
+
+
+class Comparison(BaseModel):
+    comparison: Literal["resolved", "partially_resolved", "unresolved", "inconclusive"]
+    observations: list[str]
+    confidence: float = Field(ge=0, le=1)
+    limitations: list[str]
+    requires_human_review: Literal[True] = True
+
+
+INTENTS = {
+    "civic_complaint": "Reports a new municipal issue",
+    "complaint_follow_up": "Adds information to an existing issue",
+    "complaint_verification": "Reviews a repair or requests community verification",
+    "complaint_dispute": "Disputes a repair",
+    "complaint_tracking": "Checks existing issues or a department queue",
+    "cross_department_query": "Checks work by another department in a specific area",
+    "general_question": "Asks a civic or prototype policy question",
+    "casual_conversation": "Greeting or ordinary conversation",
+    "unrelated_or_unsupported": "Other request",
+}
+CATEGORIES = {
+    "roads": "Potholes, road surface or sidewalks", "sanitation": "Garbage and dumping",
+    "drainage": "Water, flooding and drains", "lighting": "Street lighting",
+    "parks": "Parks, trees and public green spaces", "unknown": "No identifiable department",
+}
+URGENCIES = {"low": "Minor", "normal": "Routine", "high": "Significant hazard", "critical": "Immediate serious hazard"}
+SCORES = {
+    "text_image_consistency": "Do the user description and independent visual observations agree? Score only observable details.",
+    "image_relevance": "Is the visual evidence directly relevant to the issue?",
+    "context_sufficiency": "Are there specific details describing a civic issue? A location can be supplied separately.",
+    "audio_text_consistency": "Do the raw transcript and edited description agree on factual details? Allow corrections.",
+}
+QUESTIONS = [
+    {"name": name, "instructions": instruction, "type": "choice",
+     "choices": [{"value": key, "description": value} for key, value in choices.items()]}
+    for name, instruction, choices in (
+        ("intent", "Identify the current user's intent.", INTENTS),
+        ("category", "Identify civic category using user evidence.", CATEGORIES),
+        ("urgency", "Assess severity using the available evidence.", URGENCIES),
+    )
+] + [{"type": "predicate", "name": k, "instructions": v} for k, v in SCORES.items()]
+
+
+class Decision(BaseModel):
+    intent: Literal[
+        "civic_complaint", "complaint_follow_up", "complaint_verification", "complaint_dispute",
+        "complaint_tracking", "cross_department_query", "general_question", "casual_conversation",
+        "unrelated_or_unsupported"
+    ]
+    category: Literal["roads", "sanitation", "drainage", "lighting", "parks", "unknown"]
+    urgency: Literal["low", "normal", "high", "critical"]
+    text_image_consistency: float | None = Field(default=None, ge=0, le=1)
+    image_relevance: float | None = Field(default=None, ge=0, le=1)
+    context_sufficiency: float = Field(default=.8, ge=0, le=1)
+    audio_text_consistency: float | None = Field(default=None, ge=0, le=1)
+
+
+def parse_jev(raw):
+    answers = {answer["name"]: answer for answer in raw["answers"]}
+    values = {key: answers[key]["choice"] for key in ("intent", "category", "urgency")}
+    values.update({key: answers[key]["probability"] for key in SCORES})
+    return Decision.model_validate(values).model_dump()
+
+
+async def analyse(media):
+    prompt = ("Describe visible objects and observations in JSON. Use fields objects, observations, "
+              "image_quality 0–1, possible_category, limitations. Do not infer authenticity, time, cause, or exact location. "
+              "Categories: " + ", ".join(CATEGORIES))
+    try:
+        return await run("vision", structured=True, messages=[
+            {"role": "user", "content": [{"type": "text", "text": prompt}, image_part(media)]}
+        ])
+    except ProviderError as exc:
+        if not DEMO or exc.category != "configuration_required":
+            raise
+        category = next((key for key in CATEGORIES if key in media.name.lower()), "unknown")
+        for term, key in {"pothole": "roads", "garbage": "sanitation", "trash": "sanitation",
+                          "flood": "drainage", "lamp": "lighting"}.items():
+            if term in media.name.lower():
+                category = key
+        return Result(Visual(observations=[f"Demo fixture filename suggests {category}."], possible_category=category,
+                             image_quality=.8, limitations=["Simulation based on filename. Pixels were not interpreted."]).model_dump(),
+                      "demo", "filename-fixture")
+
+
+async def compare(before, after):
+    if not before or not after:
+        return Comparison(comparison="inconclusive", observations=[], confidence=0,
+                          limitations=["A before and after image are needed."]).model_dump()
+    prompt = ("Compare visible changes from first (before) to second (after) image. Return JSON fields "
+              "comparison (resolved, partially_resolved, unresolved, inconclusive), observations, confidence 0–1, "
+              "limitations, requires_human_review true. Do not assume matching time or location.")
+    try:
+        result = await run("comparison", structured=True, messages=[
+            {"role": "user", "content": [{"type": "text", "text": prompt}, image_part(before), image_part(after)]}
+        ])
+        return result.value | result.metadata
+    except ProviderError:
+        return Comparison(comparison="inconclusive", observations=[], confidence=0,
+                          limitations=["Image comparison provider is unavailable. Human evidence review is required."]).model_dump()

@@ -1,0 +1,134 @@
+import { useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Camera, CircleCheck, Clock3, Flag, MapPin, ShieldCheck, UsersRound } from "lucide-react";
+import { api, categories, date, err, send, statusLabels, upload, type Detail, type Invitation, type Media } from "./api";
+import { Button } from "./components/ui/button";
+import { CategoryIcon, Dialog, Fault, StatusTag } from "./ui";
+
+type Comparison = {comparison: string; observations: string[]; limitations: string[]};
+type Action = "start" | "resolve" | "confirm" | "dispute" | "community" | "evidence" | "escalate";
+const actions: Record<Action, string> = {
+  start: "Start work", resolve: "Submit repair evidence", confirm: "Confirm resolution", dispute: "Dispute resolution",
+  community: "Request community verification", evidence: "Add evidence", escalate: "Escalate",
+};
+
+function EvidenceInput({files, setFiles, required = false}: {files: File[]; setFiles: (files: File[]) => void; required?: boolean}) {
+  return <label className="evidence-input"><Camera size={21}/><span>{files.length ? files.map(file => file.name).join(", ") :
+    required ? "Choose an evidence photo" : "Attach evidence photos (optional)"}</span>
+    <input type="file" accept="image/jpeg,image/png,image/webp" multiple required={required}
+      onChange={e => setFiles(Array.from(e.target.files || []).slice(0, 8))}/></label>;
+}
+
+export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string; admin: boolean; onClose: () => void; readOnly?: boolean}) {
+  const client = useQueryClient();
+  const issue = useQuery({queryKey: ["issue", id], queryFn: () => api<Detail>(`/complaints/${id}`)});
+  const [action, setAction] = useState<Action>();
+  const [note, setNote] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [comparison, setComparison] = useState<Comparison>();
+  const operation = useRef<{id: string; fingerprint: string; media: Media[]} | undefined>(undefined);
+  const row = issue.data;
+  const available: Action[] = row ? admin ?
+    row.status === "NotResolved" ? ["start", "resolve", "escalate"] : row.status === "WorkInProgress" ? ["resolve", "escalate"] : [] :
+    row.status === "AdminVerified" ? ["confirm", "dispute", ...(row.verification_state === "awaiting_community" ? [] : ["community"] as const), "evidence"] : ["evidence"] : [];
+  function choose(next: Action) {
+    setAction(next); setNote(""); setFiles([]); setError(""); operation.current = undefined;
+  }
+  async function apply() {
+    if (!action) return;
+    setError(""); setBusy(true);
+    try {
+      const fingerprint = JSON.stringify([action, note, files.map(x => [x.name, x.lastModified, x.size])]);
+      if (operation.current?.fingerprint !== fingerprint) {
+        const media = await Promise.all(files.map(upload));
+        operation.current = {id: crypto.randomUUID(), fingerprint, media};
+      }
+      const pending = operation.current;
+      await send(`/complaints/${id}/actions`, {action, note, approved: true, media_ids: pending.media.map(x => x.id)}, "POST", pending.id);
+      setAction(undefined); setNote(""); setFiles([]); operation.current = undefined;
+      await client.invalidateQueries();
+    } catch (error) {setError(err(error));}
+    finally {setBusy(false);}
+  }
+  return <Dialog title={row?.id || "Complaint details"} onClose={onClose}>
+    {issue.isPending && <p className="loading">Loading complaint…</p>}
+    {issue.isError && <Fault message={err(issue.error)}/>}
+    {row && <>
+      <div className="detail-title"><CategoryIcon category={row.category}/><div><h3>{row.title}</h3><p>{row.department}</p></div></div>
+      <div className="detail-meta"><StatusTag status={row.status}/><span><MapPin size={15}/>{row.location}</span>
+        <span><UsersRound size={15}/>{row.reporters} {row.reporters === 1 ? "reporter" : "reporters"}</span>
+        {admin && <span><Flag size={15}/>Priority {row.priority}</span>}</div>
+      <p className="description">{row.description}</p>
+      {admin && <div className="notice-box">{row.sla_flag ? "Response target exceeded. " : ""}
+        {row.priority_reasons.map(item => `${item.label} +${item.points}`).join(" · ")}</div>}
+      {row.resolution && <div className="resolution"><h3><ShieldCheck size={19}/>Department repair summary</h3><p>{row.resolution}</p></div>}
+      {!!row.evidence.length && <><h3>Evidence</h3><div className="evidence-grid">{row.evidence.map(item =>
+        <figure key={item.id}>{item.mime.startsWith("image/") ?
+          <a href={`/api/media/${item.media_id}`} target="_blank" rel="noreferrer"><img src={`/api/media/${item.media_id}`} alt={item.name}/></a> :
+          <audio controls src={`/api/media/${item.media_id}`}/>}<figcaption>{item.kind.replace("_", " ")} · {item.name}</figcaption></figure>)}</div></>}
+      {row.resolution && <Button variant="outline" disabled={busy} onClick={async () => {
+        setBusy(true); setError("");
+        try {setComparison(await api<Comparison>(`/complaints/${id}/comparison`));}
+        catch (error) {setError(err(error));} finally {setBusy(false);}
+      }}>Compare before and after</Button>}
+      {comparison && <div className="notice-box"><strong>{comparison.comparison.replaceAll("_", " ")}</strong>
+        <p>{[...comparison.observations, ...comparison.limitations].join(" ")}</p></div>}
+      <h3 className="timeline-heading">Complaint timeline</h3>
+      <ol className="timeline">{row.timeline.map((entry, index) =>
+        <li key={index}><span className="timeline-point"/><div><strong>{entry.reason}</strong>
+          <small><Clock3 size={13}/>{date(entry.at)} · {statusLabels[entry.status]}</small></div></li>)}</ol>
+      {readOnly && <Button asChild><Link to={`/citizen/chat?issue=${id}`}>Manage in chat</Link></Button>}
+      {!readOnly && !action && !!available.length && <div className="button-line">{available.map(x =>
+        <Button key={x} variant={x === "confirm" || x === "resolve" || x === "start" ? "default" : "outline"} disabled={busy} onClick={() => choose(x)}>{actions[x]}</Button>)}</div>}
+      {!readOnly && action && <form className="form action-form" onSubmit={e => {e.preventDefault(); void apply();}}>
+        <h3>{actions[action]}</h3>
+        {["resolve", "dispute", "escalate", "evidence"].includes(action) && <label>{action === "resolve" ? "Repair summary" : action === "evidence" ? "Notes (optional)" : "Reason"}
+          <textarea required={action !== "evidence"} value={note} maxLength={4000} onChange={e => setNote(e.target.value)}/></label>}
+        {["resolve", "dispute", "evidence"].includes(action) && <EvidenceInput files={files} setFiles={setFiles} required={action !== "dispute"}/>}
+        {action === "community" && <p>Invite nearby opted-in citizens to verify this issue using an approximate location.</p>}
+        <div className="button-line"><Button disabled={busy}>{busy ? "Saving…" : actions[action]}</Button>
+          <Button variant="ghost" type="button" disabled={busy} onClick={() => setAction(undefined)}>Cancel</Button></div>
+      </form>}
+      <Fault message={error}/>
+    </>}
+  </Dialog>;
+}
+
+export function VerificationForm({invitation, onClose}: {invitation: Invitation; onClose: () => void}) {
+  const client = useQueryClient();
+  const [outcome, setOutcome] = useState("fixed");
+  const [feedback, setFeedback] = useState("");
+  const [files, setFiles] = useState<File[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const saved = useRef<{signature: string; id: string; media: Media[]} | undefined>(undefined);
+  async function submit() {
+    setBusy(true); setError("");
+    try {
+      const signature = JSON.stringify([outcome, feedback, files.map(file => [file.name, file.lastModified, file.size])]);
+      if (saved.current?.signature !== signature) {
+        saved.current = {signature, id: crypto.randomUUID(), media: await Promise.all(files.map(upload))};
+      }
+      await send(`/verification/${invitation.id}`, {outcome, feedback, approved: true, media_ids: saved.current.media.map(x => x.id)}, "POST", saved.current.id);
+      await client.invalidateQueries();
+      onClose();
+    } catch (error) {setError(err(error));}
+    finally {setBusy(false);}
+  }
+  return <Dialog title="Community verification" onClose={onClose}>
+    <div className="detail-title"><CategoryIcon category={invitation.category}/><div><h3>{categories[invitation.category]}</h3>
+      <p>{invitation.complaint_id} · Approx. {invitation.lat ?? "—"}, {invitation.lng ?? "—"}</p></div></div>
+    {invitation.state !== "pending" ? <p className="notice-box"><CircleCheck size={17}/> Invitation {invitation.state}.</p> :
+      <form className="form" onSubmit={e => {e.preventDefault(); void submit();}}>
+        <p>Inspect the location and describe what you can see. This invitation expires {date(invitation.expires_at)}.</p>
+        <label>Observation<select value={outcome} onChange={e => setOutcome(e.target.value)}>
+          <option value="fixed">The issue appears fixed</option><option value="unresolved">The issue remains</option></select></label>
+        <label>Field notes<textarea required value={feedback} maxLength={4000} onChange={e => setFeedback(e.target.value)}/></label>
+        <EvidenceInput files={files} setFiles={setFiles} required/>
+        <Fault message={error}/><Button disabled={busy}>{busy ? "Submitting…" : "Submit observation"}</Button>
+      </form>}
+  </Dialog>;
+}
