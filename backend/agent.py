@@ -273,6 +273,7 @@ def create_graph(db, user, conversation):
         approval.start(db, "intake", draft.id)
         return {"result": {"text": "Review this summary. I’ll submit the report when you approve it.",
                            "preview": {"id": draft.id, "description": text, "location": place["label"],
+                                       "has_coordinates": place["lat"] is not None and place["lng"] is not None,
                                        "department": DEPARTMENTS[decision["category"]], "urgency": decision["urgency"],
                                        "evidence_count": len(draft.data["media_ids"])}}, "pending": None}
 

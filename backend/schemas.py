@@ -44,10 +44,16 @@ class Chat(Input):
     public: bool = False
 
 
+class MapPin(Input):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
 class Approval(Input):
     draft_id: Key
     approved: Literal[True]
     public: bool = False
+    pin: MapPin | None = None
 
 
 class Action(Input):

@@ -460,3 +460,24 @@ def test_groq_rate_limit_uses_configured_openrouter(monkeypatch):
     result = asyncio.run(providers.run("conversation", messages=[]))
     assert result.provider == "openrouter"
     assert set(calls) == {"groq", "openrouter"}
+
+
+def test_public_pin_can_be_set_at_approval_or_after_filing(client, login):
+    login("citizen")
+    coords = {"lat": 12.9716, "lng": 77.5946}
+    first = chat(client, text="A pothole blocks a lane", place={"label": "Test Pin Lane"}, restart=True)
+    draft_id = first["preview"]["id"]
+    assert client.post("/api/chat/approve", json={"draft_id": draft_id, "approved": True, "public": True}).status_code == 422
+    result = client.post("/api/chat/approve", json={"draft_id": draft_id, "approved": True, "public": True, "pin": coords})
+    assert result.status_code == 200, result.text
+    first_id = result.json()["items"][0]["id"]
+
+    second_id = report(client, {"label": "Other Test Lane"}, "Another pothole blocks the crossing")
+    path = f"/api/complaints/{second_id}/public-pin"
+    login("neighbor")
+    assert client.put(path, json=coords).status_code == 404
+    login("citizen")
+    assert client.put(path, json=coords).status_code == 200
+    markers = {row["id"]: row for row in client.get("/api/public").json()}
+    assert {first_id, second_id} <= markers.keys()
+    assert markers[first_id]["lat"] == 12.97
