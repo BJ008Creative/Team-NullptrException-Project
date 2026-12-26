@@ -50,11 +50,45 @@ function markerPopup(issues: PublicIssue[]) {
   return list;
 }
 
-function IssueMapCanvas({issues, tiles, compact}: {issues: PublicIssue[]; tiles: Tiles; compact: boolean}) {
+type Pin = {lat: number; lng: number};
+type MapProps = {issues: PublicIssue[]; compact?: boolean; focus?: string; onPick?: (pin: Pin) => void; selectedPin?: Pin};
+
+function IssueMapCanvas({issues, tiles, compact, focus, onPick, selectedPin}: MapProps & {tiles: Tiles}) {
   const container = useRef<HTMLDivElement>(null);
   const activeMap = useRef<LeafletMap | null>(null);
   const [tilesUnavailable, setTilesUnavailable] = useState(false);
   const hasMarkers = issues.length > 0;
+  const regionBounds = useRef<ReturnType<LeafletMap["getBounds"]> | null>(null);
+  const [locationError, setLocationError] = useState("");
+  function locate() {
+    if (!window.isSecureContext) {
+      setLocationError("Open Amal over HTTPS or at http://127.0.0.1 on this device to use location.");
+      return;
+    }
+    if (!navigator.geolocation) {
+      setLocationError("This browser does not support location access. Try Chrome or Safari.");
+      return;
+    }
+    setLocationError("");
+    navigator.geolocation.getCurrentPosition(({coords}) => {
+      if (!regionBounds.current?.contains([coords.latitude, coords.longitude])) {
+        setLocationError("Your current location is outside the map region.");
+        return;
+      }
+      const pin = {lat: coords.latitude, lng: coords.longitude};
+      activeMap.current?.setView([pin.lat, pin.lng], 14);
+      onPick?.(pin);
+      setLocationError("");
+    }, error => {
+      if (error.code === 1) {
+        setLocationError("Location permission was denied or blocked. Allow Location for this site, or open Amal in Chrome or Safari.");
+      } else if (error.code === 3) {
+        setLocationError("Location timed out. Check that Location Services are on, then try again.");
+      } else {
+        setLocationError("Your device couldn’t determine its location. Check Location Services and Wi-Fi, then try again.");
+      }
+    }, {timeout: 20000, maximumAge: 60000});
+  }
 
   useEffect(() => {
     if (!container.current) return;
@@ -73,6 +107,12 @@ function IssueMapCanvas({issues, tiles, compact}: {issues: PublicIssue[]; tiles:
     map.setMaxBounds(region.pad(.35));
     map.fitBounds(region, {padding: [16, 16], animate: false});
     map.setMinZoom(map.getZoom());
+    regionBounds.current = region;
+    if (!focus && !onPick) {
+      void navigator.permissions?.query({name: "geolocation"}).then(permission => {
+        if (permission.state === "granted" && activeMap.current === map) locate();
+      }).catch(() => undefined);
+    }
     const resize = new ResizeObserver(() => map.invalidateSize({pan: false}));
     resize.observe(container.current);
     return () => {
@@ -81,6 +121,22 @@ function IssueMapCanvas({issues, tiles, compact}: {issues: PublicIssue[]; tiles:
       activeMap.current = null;
     };
   }, [tiles]);
+
+  useEffect(() => {
+    const map = activeMap.current;
+    if (!map || !onPick) return;
+    const pick = ({latlng}: {latlng: Pin}) => onPick({lat: latlng.lat, lng: latlng.lng});
+    map.on("click", pick);
+    return () => {map.off("click", pick);};
+  }, [onPick, tiles]);
+
+  useEffect(() => {
+    if (!activeMap.current || !selectedPin) return;
+    const point = marker([selectedPin.lat, selectedPin.lng], {
+      icon: divIcon({className: "issue-map-dot", html: "✓", iconSize: [30, 30]}),
+    }).addTo(activeMap.current);
+    return () => {point.remove();};
+  }, [selectedPin, tiles]);
 
   useEffect(() => {
     const map = activeMap.current;
@@ -111,16 +167,25 @@ function IssueMapCanvas({issues, tiles, compact}: {issues: PublicIssue[]; tiles:
     return () => {pins.remove();};
   }, [issues, tiles]);
 
-  return <div className={`map ${compact ? "compact" : ""}`}>
+  useEffect(() => {
+    const target = focus && issues.find(issue => issue.id === focus);
+    if (target) activeMap.current?.setView([target.lat, target.lng], 14);
+  }, [focus, issues, tiles]);
+
+  return <><div className="button-line"><button type="button" className="button outline" onClick={locate}>{onPick ? "Use current location" : "Near me"}</button>
+    {!onPick && <button type="button" className="button outline" onClick={() => {
+      if (regionBounds.current) activeMap.current?.fitBounds(regionBounds.current);
+    }}>Show South India</button>}</div>
+    {locationError && <p role="status">{locationError}</p>}
+    <div className={`map ${compact ? "compact" : ""}`}>
     <div className="issue-map-canvas" ref={container} role="region" aria-label="Map of approximate public complaint locations in South India"/>
     <p className="issue-map-note" role="status">{tilesUnavailable ? "Street map tiles are unavailable." :
-      hasMarkers ? "Locations are approximate." : "No public issues with coordinates in South India."}</p>
-  </div>;
+      onPick ? "Tap the map where the issue happened." : hasMarkers ? "Public locations are approximate." : "No public issues with coordinates in South India."}</p>
+  </div></>;
 }
 
-export default function IssueMap({issues, compact = false, focus}: {issues: PublicIssue[]; compact?: boolean; focus?: string}) {
+export default function IssueMap(props: MapProps) {
   const meta = useQuery({queryKey: ["meta"], queryFn: () => api<MapMeta>("/meta"), staleTime: 60000});
-  return meta.data?.map_tiles ? <IssueMapCanvas tiles={meta.data.map_tiles} issues={focus && issues.some(issue => issue.id === focus) ? issues.filter(issue => issue.id === focus) : issues} compact={compact}/> :
-    <div className={`map ${compact ? "compact" : ""}`}><p className="issue-map-note" role="status">
-      {meta.isError ? "Map configuration is unavailable." : "Loading the street map…"}</p></div>;
+  return meta.data?.map_tiles ? <IssueMapCanvas tiles={meta.data.map_tiles} {...props}/> :
+    <p role="status">{meta.isError ? "Map configuration is unavailable." : "Loading the street map…"}</p>;
 }

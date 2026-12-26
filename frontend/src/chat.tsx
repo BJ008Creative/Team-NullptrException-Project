@@ -1,12 +1,14 @@
+import { lazy, Suspense } from "react";
 import { useLayoutEffect, useEffect, useRef, useState, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { CircleUserRound, Upload,  ArrowRight, ArrowUp, AudioLines, Check, FileImage, LocateFixed, MapPin, MessageSquareText,
   Mic, Paperclip, ShieldCheck, Sparkles, Square, X } from "lucide-react";
 import { Button } from "./components/ui/button";
-import { api, categories, err, send, upload, type ProviderInfo, type Account, type Invitation, type Issue, type Media, type Message, type Place, type Preview } from "./api";
+import { api, categories, err, send, upload, type ProviderInfo, type Account, type Invitation, type Issue, type Media, type Message, type Place, type Pin, type Preview } from "./api";
 import { Dialog, QueryState, Fault, IssueRows, SectionHead, StatusTag } from "./ui";
 import { IssueDetail, VerificationForm } from "./issues";
+const PinMap = lazy(() => import("./issue-map"));
 
 const adminPrompts = [
   {icon: MessageSquareText, text: "Show priority queue", prompt: "Show the department priority queue."},
@@ -128,6 +130,7 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
   const [recording, setRecording] = useState(false);
   const [pendingAudio, setPendingAudio] = draft.pendingAudio;
   const [language, setLanguage] = useState(() => localStorage.getItem("amal-language") || "");
+  const [pinDraft, setPinDraft] = useState<{id: string; pin?: Pin}>();
   const [disclose, setDisclose] = useState<Record<string, boolean>>({});
   const [optimistic, setOptimistic] = draft.optimistic;
   const inputFile = useRef<HTMLInputElement>(null);
@@ -340,7 +343,7 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
   async function approve(preview: Preview) {
     setBusy(true); setError("");
     try {
-      const reply = await send<Message>("/chat/approve", {draft_id: preview.id, approved: true, public: !!disclose[preview.id]});
+      const reply = await send<Message>("/chat/approve", {draft_id: preview.id, approved: true, public: !!disclose[preview.id], pin: disclose[preview.id] && pinDraft?.id === preview.id ? pinDraft.pin : undefined});
       setAnnouncement(reply.text);
       await client.invalidateQueries();
     } catch (error) {setError(err(error));}
@@ -394,7 +397,11 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
                 {submitted ? <span className="text-success"><Check size={17}/> Submitted</span> :
                   latestPreview === preview.id && <><label className="check"><input type="checkbox" checked={!!disclose[preview.id]}
                     onChange={e => setDisclose(current => ({...current, [preview.id]: e.target.checked}))}/> Show the approximate issue on the public map</label>
-                  <Button disabled={busy} onClick={() => approve(preview)}><Check size={16}/>Approve and submit</Button></>}
+                  {disclose[preview.id] && <><Button type="button" variant="outline" onClick={() => setPinDraft({id: preview.id})}>Choose public map pin</Button>
+                    {pinDraft?.id === preview.id && <Suspense fallback={<p>Loading map…</p>}><PinMap issues={[]} compact
+                      selectedPin={pinDraft.pin} onPick={pin => setPinDraft({id: preview.id, pin})}/></Suspense>}</>}
+                  <Button disabled={busy || (!!disclose[preview.id] && !preview.has_coordinates &&
+                    !(pinDraft?.id === preview.id && pinDraft.pin))} onClick={() => approve(preview)}><Check size={16}/>Approve and submit</Button></>}
               </article>}
               {message.needs === "location" && index === messages.length - 1 && <Button className="share-location" disabled={busy} onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
               {message.needs === "consistency" && index === messages.length - 1 && <Button variant="outline" disabled={busy} onClick={() => turn(text, {text_only: true})}>Continue with text only</Button>}

@@ -23,9 +23,9 @@ from .db import (
     Notification, Operation, Preference, Report, ProviderSetting, Session, User, Verification, now,
 )
 from .map_region import SOUTH_INDIA_BOUNDS, in_south_india
-from .schemas import Action, Approval, Chat, CommunityResponse, Credential, Login, Preferences, Register, Settings
+from .schemas import Action, Approval, Chat, CommunityResponse, Credential, Login, MapPin, Preferences, Register, Settings
 from .services import (
-    DEPARTMENTS, MEDIA_ROOT, attach, audit, bad, config, current_resolution, details,
+    DEPARTMENTS, MEDIA_ROOT, attach, audit, bad, can_publish_pin, config, current_resolution, details,
     evidence_json, get_issue, issue_json, maintenance, media_for, notify_department, provenance,
     query_queue, request_community, require, resolution_event, scope, submit_draft, transition,
 )
@@ -236,6 +236,20 @@ def complaint_summary(db: Db, user: Account):
 @app.get("/api/complaints/{key}")
 def view_issue(key: str, db: Db, user: Account):
     return details(db, user, get_issue(db, user, key))
+
+
+@app.put("/api/complaints/{key}/public-pin")
+def publish_pin(key: str, payload: MapPin, db: Db, user: Account):
+    issue = get_issue(db, user, key, write=True)
+    if not can_publish_pin(db, user, issue):
+        bad("Only the original reporter can publish this map pin.", 403)
+    if not in_south_india(payload.lat, payload.lng):
+        bad("Select a location inside the South India service area.", 422)
+    issue.lat, issue.lng, issue.public = payload.lat, payload.lng, True
+    issue.updated_at = now()
+    audit(db, user, "public_pin_updated", issue.id)
+    db.commit()
+    return details(db, user, issue)
 
 
 @app.get("/api/public")
@@ -449,7 +463,15 @@ def approve(payload: Approval, db: Db, user: Account):
         bad("This preview is unavailable.", 404)
     replay = bool(draft.complaint_id)
     if not replay:
-        draft.data = {**draft.data, "public": payload.public}
+        data = {**draft.data, "public": payload.public}
+        if payload.pin:
+            if not payload.public or not in_south_india(payload.pin.lat, payload.pin.lng):
+                bad("Select a public pin inside the South India service area.", 422)
+            data.update(lat=payload.pin.lat, lng=payload.pin.lng)
+        if payload.public and (data.get("lat") is None or data.get("lng") is None or
+                               not in_south_india(data["lat"], data["lng"])):
+            bad("Choose a map pin in South India, or turn off public sharing and submit privately.", 422)
+        draft.data = data
         approval.resume(db, "intake", draft.id, "submit")
     issue, linked = submit_draft(db, user, draft.id)
     text = (f"Your report was linked to {issue.id}. Your evidence was saved and the issue’s priority was reviewed."

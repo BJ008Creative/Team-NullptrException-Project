@@ -268,6 +268,11 @@ def evidence_json(db, row):
     return {"id": row.id, "media_id": media.id, "kind": row.kind, "mime": media.mime, "name": media.name}
 
 
+def can_publish_pin(db, user, issue):
+    return user.role == "citizen" and db.scalar(select(Report.user_id).where(Report.complaint_id == issue.id)
+        .order_by(Report.created_at, Report.id).limit(1)) == user.id
+
+
 def details(db, user, issue):
     evidence = []
     for row in db.scalars(select(Evidence).where(Evidence.complaint_id == issue.id).order_by(Evidence.created_at)):
@@ -275,7 +280,7 @@ def details(db, user, issue):
         if user.role == "admin" or media.owner_id == user.id or row.kind == "resolution":
             evidence.append(evidence_json(db, row))
     events = db.scalars(select(Timeline).where(Timeline.complaint_id == issue.id).order_by(Timeline.id))
-    return issue_json(db, issue) | {"evidence": evidence, "timeline": [
+    return issue_json(db, issue) | {"can_publish_pin": can_publish_pin(db, user, issue), "map_public": issue.public, "evidence": evidence, "timeline": [
         {"status": e.status, "previous": e.previous, "reason": e.reason, "at": e.created_at} for e in events
     ]}
 

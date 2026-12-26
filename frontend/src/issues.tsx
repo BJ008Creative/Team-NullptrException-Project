@@ -1,10 +1,12 @@
+import { lazy, Suspense } from "react";
 import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Camera, CircleCheck, Clock3, Flag, MapPin, ShieldCheck, UsersRound } from "lucide-react";
-import { api, categories, date, err, send, statusLabels, upload, type Detail, type Invitation, type Media } from "./api";
+import { api, categories, date, err, send, statusLabels, upload, type Detail, type Invitation, type Media, type Pin } from "./api";
 import { Button } from "./components/ui/button";
 import { CategoryIcon, Dialog, Fault, StatusTag } from "./ui";
+const PinMap = lazy(() => import("./issue-map"));
 
 type Comparison = {comparison: string; observations: string[]; limitations: string[]};
 type Action = "start" | "resolve" | "confirm" | "dispute" | "community" | "evidence" | "escalate";
@@ -33,6 +35,18 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
   const [files, setFiles] = useState<File[]>([]);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [placingPin, setPlacingPin] = useState(false);
+  const [pin, setPin] = useState<Pin>();
+  async function publishPin() {
+    if (!pin) return;
+    setBusy(true); setError("");
+    try {
+      await send(`/complaints/${id}/public-pin`, pin, "PUT");
+      setPlacingPin(false);
+      await client.invalidateQueries();
+    } catch (failure) {setError(err(failure));}
+    finally {setBusy(false);}
+  }
   const [comparison, setComparison] = useState<Comparison>();
   const operation = useRef<{id: string; fingerprint: string; media: Media[]} | undefined>(undefined);
   const row = issue.data;
@@ -67,6 +81,13 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
         <span><UsersRound size={15}/>{row.reporters} {row.reporters === 1 ? "reporter" : "reporters"}</span>
         {admin && <span><Flag size={15}/>Priority {row.priority}</span>}</div>
       <p className="description">{row.description}</p>
+      {row.can_publish_pin && <Button variant="outline" onClick={() => setPlacingPin(value => !value)}>
+        {placingPin ? "Close pin picker" : row.map_public && row.lat !== null ? "Update public map pin" : "Add public map pin"}
+      </Button>}
+      {placingPin && <><Suspense fallback={<p>Loading map…</p>}><PinMap issues={[]} compact
+        selectedPin={pin} onPick={setPin}/></Suspense>
+        <p>This publishes the approximate issue location on the public map.</p>
+        <Button disabled={!pin || busy} onClick={publishPin}>Publish pin</Button></>}
       {admin && <div className="notice-box">{row.sla_flag ? "Response target exceeded. " : ""}
         {row.priority_reasons.map(item => `${item.label} +${item.points}`).join(" · ")}</div>}
       {row.resolution && <div className="resolution"><h3><ShieldCheck size={19}/>Department repair summary</h3><p>{row.resolution}</p></div>}
