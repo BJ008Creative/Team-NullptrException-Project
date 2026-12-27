@@ -1,7 +1,10 @@
 # JanSetu
 
 **Cosmicraft Labs AI Hackathon · Unstop · Team NullptrException**
-<img width="271" height="67" alt="image" src="https://github.com/user-attachments/assets/1d6b2390-8b26-4fd7-9a73-f4f5755f428f" />
+
+
+<img width="271" height="67" alt="image" src="https://github.com/user-attachments/assets/80e9bbc7-6257-4222-bb67-11dd651e61d0" />
+
 
 
 
