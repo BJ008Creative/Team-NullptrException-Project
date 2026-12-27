@@ -10,7 +10,6 @@ import { Button } from "./components/ui/button";
 import { CategoryIcon, Empty, Fault, IssueRows, Metric, SectionHead, Pager, QueryState } from "./ui";
 import { ChatPage } from "./chat";
 import { IssueDetail } from "./issues";
-import { DeveloperAccess } from "./settings";
 import "@fontsource/poppins/latin-400.css";
 import "@fontsource/poppins/latin-500.css";
 import "@fontsource/poppins/latin-700.css";
@@ -32,7 +31,6 @@ const citizenNav = [
   {path: "verification", text: "Verification", icon: ShieldCheck},
 ];
 const adminNav = [
-  {path: "settings", text: "Settings", icon: Settings},
   {path: "dashboard", text: "Overview", icon: House}, {path: "complaints", text: "Department queue", icon: ClipboardList},
   {path: "chat", text: "Department assistant", icon: MessageSquareText}, {path: "verification", text: "Verification", icon: ShieldCheck},
   {path: "analytics", text: "Analytics", icon: ChartNoAxesColumnIncreasing},
@@ -247,7 +245,7 @@ function Shell({user}: {user: Account}) {
         <Fault message={logoutError}/><Fault message={chatError} onDismiss={() => setChatError("")}/>
         <Routes>
           {admin && <Route path="dashboard" element={<Dashboard/>}/>}
-          <Route path="settings" element={<ResidentSettings user={user}/>}/>
+          {!admin && <Route path="settings" element={<ResidentSettings user={user}/>}/>} 
           <Route path="chat" element={threads.isPending ? <QueryState query={threads}/> : <ChatPage key={active} user={user} threadId={active}/>}/>
           <Route path="complaints" element={<Complaints user={user}/>}/>
           <Route path="notifications" element={<><QueryState query={notifications}/>{notifications.data && !notifications.error &&
@@ -256,7 +254,6 @@ function Shell({user}: {user: Account}) {
           <Route path="verification" element={<VerificationPage user={user}/>}/>
           {!admin && <Route path="map" element={<PublicMap/>}/>}
           {admin && <Route path="analytics" element={<Analytics/>}/>}
-          <Route path="developer-settings" element={<Navigate replace to={prefix + "/settings?keys=1"}/>}/>
           <Route path="*" element={<Navigate to={home(user.role)} replace/>}/>
         </Routes>
       </main>
@@ -265,7 +262,6 @@ function Shell({user}: {user: Account}) {
 }
 
 function ResidentSettings({user}: {user: Account}) {
-  const [params] = useSearchParams();
   const locationKey = `jansetu-auto-location:${user.email}`;
   const [autoLocation, setAutoLocation] = useState(() => localStorage.getItem(locationKey) === "true");
   const [locationNotice, setLocationNotice] = useState("");
@@ -291,10 +287,6 @@ function ResidentSettings({user}: {user: Account}) {
         <p role="status">{locationNotice}</p>
       </div>
     </details>}
-    <details open={user.role === "admin" || params.has("keys")}>
-      <summary>Developer Tools</summary>
-      <DeveloperAccess/>
-    </details>
   </section>;
 }
 
@@ -505,8 +497,6 @@ function App() {
   const account = useQuery({queryKey: ["account"], queryFn: () => api<Account>("/me"), staleTime: 5 * 60 * 1000});
   if (account.isPending) return <main className="app-loading"><img className="jansetu-mark" src="/jansetu-logo.png" alt=""/><span>Loading JanSetu…</span></main>;
   return <Routes>
-    <Route path="/developer-tools" element={<Navigate replace to={!account.data ? "/login" :
-      "/" + account.data.role + "/settings?keys=1"}/>}/>
     <Route path="/login" element={account.data ? <Navigate to={home(account.data.role)} replace/> : <Login/>}/>
     <Route path="/citizen/*" element={account.data?.role === "citizen" ? <Shell key={account.data.email} user={account.data}/> :
       <Navigate to={account.data ? "/admin/dashboard" : "/login"} replace/>}/>
