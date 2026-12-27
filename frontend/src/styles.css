@@ -32,7 +32,7 @@ svg { flex-shrink:0; }
 .text-link { display:inline-flex; align-items:center; gap:6px; color:var(--accent); font-weight:680; font-size:.81rem; white-space:nowrap; }
 .text-link:hover { text-decoration:underline; }
 .text-success { color:#227052; display:inline-flex; align-items:center; gap:7px; font-weight:650; font-size:.85rem; }
-.fault { color:#922a44; background:#fff2f5; padding:10px 12px; border:1px solid #f7d6df; border-radius:8px; font-size:.86rem; }
+.fault { color:white; background:#bd2626; padding:12px 14px; border:0; border-radius:12px; line-height:1.45; font-size:.86rem; }
 .loading { padding:24px; color:var(--muted); font-size:.9rem; }
 .app-loading { min-height:100dvh; display:grid; place-content:center; justify-items:center; gap:12px; color:var(--accent); }
 .login-shell {
@@ -104,7 +104,7 @@ svg { flex-shrink:0; }
 .form .check,.check { display:flex; align-items:center; gap:8px; font-size:.84rem; line-height:1.35; font-weight:520; color:#436457; }
 .check input { width:16px; height:16px; accent-color:var(--accent); flex-shrink:0; }
 .form p { color:var(--muted); font-size:.87rem; }
-.form .fault { color:#922a44; }
+
 .two-fields { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
 .login-form .form > button { width:100%; margin-top:3px; }
 .login-register { display:flex; justify-content:center; flex-wrap:wrap; gap:8px; margin-top:22px; color:var(--muted); font-size:.85rem; }

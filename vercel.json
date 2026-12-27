@@ -1,0 +1,17 @@
+{
+  "framework": null,
+  "installCommand": "npm ci --prefix frontend --no-audit --no-fund",
+  "buildCommand": "npm run build --prefix frontend",
+  "outputDirectory": "frontend/dist",
+  "regions": ["sin1"],
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 60,
+      "includeFiles": "backend/**"
+    }
+  },
+  "rewrites": [
+    {"source": "/api/(.*)", "destination": "/api/index"},
+    {"source": "/((?!api/).*)", "destination": "/index.html"}
+  ]
+}

@@ -1,4 +1,5 @@
 import asyncio
+import json
 from uuid import uuid4
 
 import pytest
@@ -7,8 +8,8 @@ from cryptography.fernet import Fernet
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from backend import agent, providers
-from backend.db import Audit, ProviderSetting, Report, Session, WorkflowCheckpoint
+from backend import agent, providers, services
+from backend.db import Audit, Draft, Evidence, Media, ProviderSetting, Report, Session, User, WorkflowCheckpoint, now
 from backend.main import app
 from backend.seed import fixture_image
 
@@ -182,6 +183,7 @@ def test_missing_location_and_cross_department(client, login):
     login("roads")
     answer = chat(client, text="Is there drainage work on Oak Avenue?")
     assert any(item["department"] == "Water & Drainage" for item in answer["items"])
+    assert any(item["location"] == "Oak Avenue" for item in answer["items"])
     assert "reporter" not in str(answer["items"]).lower()
 
 
@@ -211,6 +213,53 @@ def test_admin_work_area_follow_up_without_keys(client, login):
     login("roads")
     assert chat(client, text="Check whether other departments have ongoing work.")["needs"] == "work_area"
     assert any(item["department"] == "Water & Drainage" for item in chat(client, text="Oak Avenue")["items"])
+
+
+def test_contradictory_lighting_report_requires_clarification(client, login):
+    login("citizen")
+    response = chat(client, text="The streetlight is working, but it has not turned on for several days.", restart=True)
+    assert response["needs"] == "description"
+    assert "Which part should I record" in response["text"]
+    assert "preview" not in response
+
+
+def test_abandoned_draft_media_is_cleaned_but_submitted_media_is_retained(client, login, monkeypatch):
+    from datetime import timedelta
+    from backend.db import MediaPayload
+
+    monkeypatch.setenv("DRAFT_MEDIA_RETENTION_HOURS", "1")
+    login("citizen")
+    abandoned_media = photo(client, "abandoned.png")
+    with Session.begin() as db:
+        owner = db.scalar(select(User.id).where(User.email == "citizen@civicdesk.test"))
+        media = db.get(Media, abandoned_media)
+        media.created_at = now() - timedelta(hours=2)
+        db.add(Draft(owner_id=owner, data={"media_ids": [abandoned_media]},
+                     created_at=now() - timedelta(hours=2)))
+    with Session.begin() as db:
+        services.maintenance(db)
+    with Session() as db:
+        assert db.get(Media, abandoned_media) is None
+        assert db.get(MediaPayload, abandoned_media) is None
+
+    active_media = photo(client, "active.png")
+    with Session.begin() as db:
+        owner = db.scalar(select(User.id).where(User.email == "citizen@civicdesk.test"))
+        db.get(Media, active_media).created_at = now() - timedelta(hours=2)
+        db.add(Draft(owner_id=owner, data={"media_ids": [active_media]}))
+    with Session.begin() as db:
+        services.maintenance(db)
+    with Session() as db:
+        assert db.get(Media, active_media) is not None
+
+    submitted = report(client, {"label": "Synthetic Retained Media Lane"}, with_image=True)
+    with Session.begin() as db:
+        media_id = db.scalar(select(Evidence.media_id).where(Evidence.complaint_id == submitted))
+        db.get(Media, media_id).created_at = now() - timedelta(hours=2)
+    with Session.begin() as db:
+        services.maintenance(db)
+    with Session() as db:
+        assert db.get(Media, media_id) is not None
 
 
 def test_provider_validation_secret_and_fallback(client, login, monkeypatch):
@@ -291,10 +340,10 @@ def test_whisper_provenance_and_editable_canonical(client, login, monkeypatch):
         return await original_run(cap, **args)
 
     monkeypatch.setattr(providers, "run", asr)
-    before = set(providers.MEDIA_ROOT.iterdir())
+    before = set(services.MEDIA_ROOT.glob("*"))
     dictated = client.post("/api/dictate", files={"file": ("voice.wav", audio.getvalue(), "audio/wav")})
     assert dictated.json() == {"text": "There is a deep pothole."}
-    assert set(providers.MEDIA_ROOT.iterdir()) == before
+    assert set(services.MEDIA_ROOT.glob("*")) == before
     asr_response = client.post("/api/transcribe", data={"media_id": clip["id"], "language": "en"})
     assert asr_response.status_code == 200, asr_response.text
     transcript = asr_response.json()
@@ -454,15 +503,17 @@ def test_first_chat_succeeds_with_provider_audit(client, monkeypatch):
     assert any(row["role"] == "assistant" and issue in row["text"] for row in history)
 
 
-def test_typed_submit_guides_preview_without_a_provider(client, login, monkeypatch):
+def test_typed_submit_approves_preview_without_a_provider(client, login, monkeypatch):
     login("citizen")
 
     async def unexpected_provider(*args, **kwargs):
         raise AssertionError("Typed approval should not use a provider")
 
+    preview = chat(client, restart=True, text="Big pothole at Synthetic Avenue")["preview"]
     monkeypatch.setattr(providers, "run", unexpected_provider)
     result = chat(client, text="Yes submit")
-    assert "Approve and submit" in result["text"]
+    assert result["submitted"] == preview["id"]
+    assert chat(client, text="submit it")["submitted"] == preview["id"]
 
 
 def test_hindi_pothole_fallback_and_named_landmark(client, login):
@@ -536,3 +587,113 @@ def test_configured_provider_failure_prompts_retry(client, login, monkeypatch):
     response = client.post("/api/chat", json={"text": "A pothole is blocking the lane"})
     assert response.status_code == 503
     assert "retry" in response.json()["detail"]
+
+
+def test_chat_repair_and_voice_guard(client, login):
+    from backend.main import validate_speech
+    from fastapi import HTTPException
+    login("citizen")
+    preview = chat(client, restart=True, text="Pothole at Mock Street")["preview"]
+    result = chat(client, text="submit it")
+    assert result["submitted"] == preview["id"]
+    key = result["items"][0]["id"]
+    login("roads")
+    assert act(client, key, "resolve", "Repaired the road", [photo(client)]).is_success
+    login("citizen")
+    assert "Completed" in chat(client, text=f"{key} fixed")["text"]
+    with pytest.raises(HTTPException):
+        validate_speech({"text": "저걸 가보", "language": "korean"}, {"languages": "en,hi,bn"})
+    validate_speech({"text": "জল খাবো", "language": "bengali"}, {"languages": "en,hi,bn"})
+
+def test_community_chat_verification(client, login):
+    login("citizen")
+    key = report(client, {"label": "Synthetic Chat Junction", "lat": 40.735, "lng": -73.98})
+    login("roads")
+    assert act(client, key, "resolve", "Road patched", [photo(client)]).is_success
+    login("citizen")
+    chat(client, text=f"request community verification for {key}")
+    login("volunteer")
+    prompt = f"{key} still broken, the hole remains"
+    assert client.post("/api/chat", json={"text": prompt}).status_code == 422
+    assert "NotResolved" in chat(client, text=prompt, media_ids=[photo(client)])["text"]
+
+
+def test_configured_chat_failure_is_visible(client, login, monkeypatch):
+    login("citizen")
+    async def unavailable(cap, **kwargs):
+        raise providers.ProviderError("http_429", True)
+    monkeypatch.setattr(providers, "run", unavailable)
+    assert client.post("/api/chat", json={"text": "hello", "restart": True}).status_code == 503
+
+
+def test_admin_invitation_is_single_use_and_department_scoped(client, monkeypatch):
+    import hashlib
+
+    code = uuid4().hex
+    digest = hashlib.sha256(code.encode()).hexdigest()
+    monkeypatch.setenv("ADMIN_INVITE_HASHES", json.dumps({digest: "roads"}))
+    data = {"name": "Test Admin", "email": "invited@example.test", "password": "test-password-123"}
+    route = "/api/auth/register-admin"
+    assert client.post(route, json=data).status_code == 422
+    assert client.post(route, json=dict(data, invitation="wrong")).status_code == 403
+    assert client.post(route, json=dict(data, invitation=code, developer=True)).status_code == 422
+    result = client.post(route, json=dict(data, invitation=code))
+    assert result.status_code == 201
+    assert result.json()["role"] == "admin"
+    assert result.json()["departments"] == ["Roads & Infrastructure"]
+    assert not result.json()["developer"]
+    assert client.get("/api/developer").status_code == 403
+    assert client.post(route, json=dict(data, invitation=code, email="another@example.test")).status_code == 403
+    client.cookies.clear()
+    assert client.post("/api/auth/login", json={k: data[k] for k in ("email", "password")}).json()["role"] == "admin"
+
+
+def test_named_location_and_independent_threads(client, login):
+    login("citizen")
+    first = client.post("/api/chat/threads").json()["id"]
+    second = client.post("/api/chat/threads").json()["id"]
+    path = "/api/chat?thread=" + first
+    complaint = "there is a pothole on the road"
+    for text in (complaint, "on the road", "near my house", "I don’t know", "submit it"):
+        reply = client.post(path, json={"text": text}).json()
+        assert reply.get("needs") == "location" and "preview" not in reply
+    assert client.get("/api/chat?thread=" + second).json()["messages"] == []
+    client.post("/api/chat?thread=" + second, json={"text": "hello"})
+    assert client.get(path).json()["pending"]
+    preview = client.post(path, json={"text": "near Indiranagar Metro Station"}).json()["preview"]
+    assert preview["description"] == complaint
+    assert preview["location"] == "Indiranagar Metro Station"
+    assert client.post("/api/chat/approve?thread=" + second, json={
+        "draft_id": preview["id"], "approved": True}).status_code == 409
+    assert client.post(path, json={"text": "submit it"}).json()["submitted"] == preview["id"]
+    assert client.get(path).json()["messages"][0]["text"] == complaint
+    assert len(client.get("/api/chat?thread=" + second).json()["messages"]) == 2
+    assert any(t["id"] == first and t["title"] == complaint for t in client.get("/api/chat/threads").json())
+    login("neighbor")
+    assert client.get(path).status_code == 404
+    assert client.post(path, json={"text": "hello"}).status_code == 404
+    assert all(t["id"] != first for t in client.get("/api/chat/threads").json())
+
+
+def test_existing_vague_preview_recovered(client, login):
+    from backend.db import Conversation, Draft
+    login("citizen")
+    preview = chat(client, restart=True, text="Pothole on Willow Lane")["preview"]
+    with Session.begin() as db:
+        draft = db.get(Draft, preview["id"])
+        draft.data = {**draft.data, "location": "the road", "description": "Pothole on the road"}
+        convo = db.get(Conversation, draft.owner_id)
+        convo.messages = [*convo.messages[:-1], {**convo.messages[-1],
+                          "preview": {**preview, "location": "the road"}}]
+    assert client.get("/api/chat").json()["messages"][-1]["needs"] == "location"
+    assert chat(client, text="MG Road")["preview"]["description"] == "Pothole on the road"
+
+
+def test_groq_wrapped_decision(monkeypatch):
+    async def wrapped(*args, **kwargs):
+        decision = {"intent": "civic_complaint", "category": "roads", "urgency": "normal"}
+        return {"choices": [{"message": {"content": json.dumps({"properties": decision})}}]}
+    monkeypatch.setattr(providers, "request", wrapped)
+    result, _ = asyncio.run(providers.invoke("jev", "groq", providers.GROQ_TEXT, "fake", "https://example.test",
+                            providers.default_route("jev"), messages=[], structured=True))
+    assert result["category"] == "roads"

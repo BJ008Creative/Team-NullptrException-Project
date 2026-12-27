@@ -64,9 +64,11 @@ Use `SETTINGS_ENCRYPTION_KEY` for database-stored provider keys. Generate it wit
 | `DATABASE_URL` | SQLAlchemy PostgreSQL URL. If omitted, the default is local PostgreSQL at `127.0.0.1/civic`. |
 | `POSTGRES_PASSWORD` | Local Compose database password. Match it in `DATABASE_URL`. |
 | `DEMO_PASSWORD` | Optional seed input. The CLI prompts if absent. |
+| `ADMIN_INVITE_HASHES` | JSON object mapping SHA-256 invitation-code digests to department IDs (`roads`, `drainage`, `sanitation`, `lighting`, `parks`). |
 | `SETTINGS_ENCRYPTION_KEY` | Fernet server key for database-stored AI credentials. |
 | `GROQ_API_KEY`, `AI_GATEWAY_API_KEY`, `OPENAI_API_KEY` | Optional live provider credentials. |
 | `MEDIA_DIRECTORY` | Private evidence storage directory, default `var/media`. |
+| `DRAFT_MEDIA_RETENTION_HOURS` | Retention period for unsubmitted draft media before scheduled cleanup; default `72`. |
 
 For a non-demo instance, set `APP_MODE=production`, apply migrations, and provision the first administrator through the CLI. The command also loads departments and policies.
 

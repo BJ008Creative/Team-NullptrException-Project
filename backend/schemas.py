@@ -22,6 +22,10 @@ class Register(Login):
     name: Short
 
 
+class AdminRegister(Register):
+    invitation: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+
+
 class Place(Input):
     label: Short
     lat: float | None = Field(default=None, ge=-90, le=90)
@@ -34,6 +38,11 @@ class Place(Input):
         return self
 
 
+class MapPin(Input):
+    lat: float = Field(ge=-90, le=90)
+    lng: float = Field(ge=-180, le=180)
+
+
 class Chat(Input):
     text: str = Field(default="", max_length=4000)
     media_ids: Keys = Field(default_factory=list)
@@ -42,11 +51,7 @@ class Chat(Input):
     text_only: bool = False
     restart: bool = False
     public: bool = False
-
-
-class MapPin(Input):
-    lat: float = Field(ge=-90, le=90)
-    lng: float = Field(ge=-180, le=180)
+    pin: MapPin | None = None
 
 
 class Approval(Input):
@@ -54,6 +59,7 @@ class Approval(Input):
     approved: Literal[True]
     public: bool = False
     pin: MapPin | None = None
+    place: Place | None = None
 
 
 class Action(Input):

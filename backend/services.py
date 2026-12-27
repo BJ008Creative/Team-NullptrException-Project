@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, select, text
 
 from .db import (
-    ROOT, Audit, Complaint, Content, Draft, Evidence, Link, Media, Membership,
+    ROOT, SERVERLESS, MediaPayload, Session, Audit, Complaint, Content, Draft, Evidence, Link, Media, Membership,
     Notification, Preference, ProviderSetting, Report, Reporter, Timeline,
     Verification, engine, now,
 )
@@ -24,7 +24,7 @@ DEPARTMENTS = {
 DEFAULTS = {
     "consistency": .68, "priority_threshold": 75, "verification_km": 3,
     "verification_hours": 72, "sla_hours": 72, "image_mb": 5, "audio_mb": 15,
-    "languages": "en,hi,es,fr,ta,te,kn,bn,ml,mr",
+    "languages": "en,hi,ta,te,kn,bn,ml,mr,gu,pa,ur",
 }
 MEDIA_ROOT = ROOT / os.getenv("MEDIA_DIRECTORY", "var/media")
 TERM = re.compile(r"[a-z]{3,}", re.I)
@@ -35,9 +35,38 @@ def bad(message, code=400):
     raise HTTPException(code, message)
 
 
+SPEECH_LANGUAGES = {"en": "english", "hi": "hindi", "bn": "bengali", "ta": "tamil", "te": "telugu",
+                    "kn": "kannada", "ml": "malayalam", "mr": "marathi", "gu": "gujarati",
+                    "pa": "punjabi", "ur": "urdu", "as": "assamese", "sa": "sanskrit", "ne": "nepali",
+                    "sd": "sindhi", "or": "odia"}
+
+
+def media_bytes(media):
+    if not SERVERLESS:
+        return (MEDIA_ROOT / media.id).read_bytes()
+    with Session() as db:
+        payload = db.get(MediaPayload, media.id)
+        if not payload:
+            bad("Media not found.", 404)
+        return payload.data
+
+
 def config(db):
     row = db.get(ProviderSetting, "general")
-    return DEFAULTS | (row.data if row else {})
+    settings = DEFAULTS | (row.data if row else {})
+    settings["languages"] = ",".join(code for code in settings["languages"].split(",") if code in SPEECH_LANGUAGES) or DEFAULTS["languages"]
+    if SERVERLESS:
+        for cap in ("audio_mb", "image_mb"):
+            settings[cap] = min(settings[cap], 4)
+    return settings
+
+
+def draft_media_retention_hours():
+    try:
+        value = int(os.getenv("DRAFT_MEDIA_RETENTION_HOURS", "72"))
+    except ValueError:
+        value = 72
+    return max(1, value)
 
 
 def require(user, role):
@@ -316,6 +345,11 @@ def request_community(db, user, issue):
 
 def cross_department(db, user, area, category=None):
     require(user, "admin")
+    # An admin without a department membership must not receive a broad
+    # cross-department view. Explicitly fail closed instead of relying on SQL
+    # NOT IN (empty subquery) semantics.
+    if not db.scalar(select(Membership.department_id).where(Membership.user_id == user.id).limit(1)):
+        bad("A department assignment is required for this lookup.", 403)
     area = area.strip()
     if len(area) < 3 or len(area) > 100:
         bad("Enter a specific area or street.")
@@ -324,11 +358,12 @@ def cross_department(db, user, area, category=None):
         Complaint.status == "WorkInProgress"
     ).order_by(Complaint.priority.desc()).limit(1000))
     return [{"id": x.id, "department": DEPARTMENTS[x.department_id], "category": x.category,
-             "location": area, "status": x.status}
+             "location": x.location, "status": x.status}
             for x in rows if area.casefold() in x.location.casefold() and (not category or category == x.category)][:8]
 
 
 def maintenance(db):
+    cleanup_abandoned_media(db)
     open_issues = db.scalars(select(Complaint).where(Complaint.status.in_(("NotResolved", "WorkInProgress")),
         Complaint.sla_flag.is_(False), Complaint.created_at < now() - timedelta(hours=config(db)["sla_hours"]))
         .with_for_update(skip_locked=True))
@@ -362,3 +397,41 @@ def maintenance(db):
     ).with_for_update(skip_locked=True)):
         issue = db.get(Complaint, request.complaint_id)
         notify(db, request.citizen_id, issue, "Your community verification invitation expires soon.", f"reminder:{request.id}")
+
+
+def cleanup_abandoned_media(db):
+    """Remove expired, unsubmitted draft media without touching complaint evidence."""
+    cutoff = now() - timedelta(hours=draft_media_retention_hours())
+    take_intake_lock(db)
+
+    stale = db.scalars(select(Draft).where(
+        Draft.complaint_id.is_(None), Draft.created_at < cutoff
+    ).with_for_update()).all()
+    stale_ids = set()
+    for draft in stale:
+        stale_ids.update(draft.data.get("retained_media_ids", draft.data.get("media_ids", [])))
+        db.delete(draft)
+
+    remaining_draft_ids = set()
+    for draft in db.scalars(select(Draft).where(Draft.complaint_id.is_(None))):
+        remaining_draft_ids.update(draft.data.get("retained_media_ids", draft.data.get("media_ids", [])))
+
+    # Evidence is the authoritative submitted-complaint reference. Drafts that
+    # already have a complaint_id are also retained defensively if a legacy or
+    # partially failed submission did not create evidence yet.
+    protected_ids = set(db.scalars(select(Evidence.media_id)).all())
+    for draft in db.scalars(select(Draft).where(Draft.complaint_id.is_not(None))):
+        protected_ids.update(draft.data.get("retained_media_ids", draft.data.get("media_ids", [])))
+
+    candidates = db.scalars(select(Media).where(
+        Media.id.in_(stale_ids), Media.created_at < cutoff
+    ).with_for_update()).all()
+    for media in candidates:
+        if media.id in protected_ids or media.id in remaining_draft_ids:
+            continue
+        for content in db.scalars(select(Content).where(Content.media_id == media.id)).all():
+            db.delete(content)
+        # The media_payloads foreign key cascades when the media row is removed.
+        if not SERVERLESS:
+            (MEDIA_ROOT / media.id).unlink(missing_ok=True)
+        db.delete(media)

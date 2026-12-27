@@ -29,7 +29,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     throw new Error(typeof error.detail === "string" ? error.detail :
-      Array.isArray(error.detail) ? error.detail.map((item: {msg: string}) => item.msg).join(" ") : "The request could not be completed.");
+      Array.isArray(error.detail) ? error.detail.map((item: {msg: string}) => item.msg).join(" ") : response.status >= 500 ? "JanSetu couldn’t reach the service. Please try again in a moment." : "Please check your message and try again.");
   }
   return response.json() as Promise<T>;
 }
