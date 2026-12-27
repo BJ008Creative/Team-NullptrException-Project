@@ -389,7 +389,7 @@ def create_graph(db, user, conversation):
                 return {"calls": calls, "messages": [*state["messages"], {"role": "assistant", "content": msg.get("content"),
                                                                         "tool_calls": calls}]}
             answer = msg.get("content") or "I couldn’t answer that request."
-            if re.search(r"^(?:i(?:'m| am| will|'ll) |let me |one moment[, ]*)?(?:fetch(?:ing)?|check(?:ing)?|retriev(?:e|ing)|look(?:ing)? up|please wait)\b", answer.strip(), re.I) and len(answer) < 180 and "?" not in answer:
+            if providers.pending_reply(msg):
                 raise HTTPException(503, "I couldn't finish that lookup. Please retry or choose another model in Settings.")
             result = {"text": answer, "sources": state["context"]}
             if intent == "cross_department_query" and not state["iterations"] and not state.get("work_area") and "?" in answer:

@@ -26,7 +26,10 @@ def queue(db, user, text, place):
                             Complaint.lng.between(place.lng - .05, place.lng + .05))
     elif area:
         query = query.where(func.lower(Complaint.location).contains(area.lower(), autoescape=True))
-    rows = db.scalars(query.order_by(Complaint.priority.desc(), Complaint.created_at).limit(5)).all()
+    single = re.search(r"\b(?:top|highest)[ -]priority\b", text, re.I) and not re.search(
+        r"\b(?:works|tasks|issues|complaints|queue|list|reports)\b", text, re.I)
+    rows = db.scalars(query.order_by(Complaint.priority.desc(), Complaint.created_at, Complaint.id)
+                      .limit(1 if single else 5)).all()
     items = [slim(issue_json(db, row)) for row in rows]
     where = f" near {area}" if area else " in your department"
     if not rows:

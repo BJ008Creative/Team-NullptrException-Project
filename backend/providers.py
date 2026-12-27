@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -306,6 +307,19 @@ def configured(db, cap):
     return any(key for _, _, key, _ in credentials_for(db, cap)[1])
 
 
+def pending_reply(message):
+    """A status-only reply with no tool call cannot finish a chat turn."""
+    if not isinstance(message, dict) or message.get("tool_calls"):
+        return False
+    text = (message.get("content") or "").strip().lower().replace("\u2019", "'")
+    if len(text) >= 180 or "?" in text:
+        return False
+    return bool(re.match(
+        r"^(?:(?:sure|okay|ok)[!,. ]+)?(?:i(?:'m| am) |one moment[, ]*)?"
+        r"(?:(?:fetching|checking|retrieving|looking up|please wait|working on it)\b"
+        r"|(?:i'll|i will|let me) (?:fetch|check|retrieve|look up)\b)", text))
+
+
 async def run(cap, **kwargs):
     with Session() as db:
         settings, credentials = credentials_for(db, cap)
@@ -326,6 +340,8 @@ async def run(cap, **kwargs):
                 selected_model = ("whisper-large-v3" if cap == "asr" and provider == "groq" and
                                   model == "whisper-large-v3-turbo" and call.get("language") in ("hi", "bn", "", None) else model)
                 value, usage = await invoke(cap, provider, selected_model, key, url, settings, **call)
+                if cap in {"planner", "conversation"} and pending_reply(value):
+                    raise ProviderError("invalid_response", True)
             except (ValueError, TypeError, KeyError, IndexError, ValidationError):
                 last = ProviderError("invalid_response", True)
             except ProviderError as exc:

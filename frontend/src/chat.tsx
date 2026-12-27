@@ -180,6 +180,12 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   const [language, setLanguage] = useState(() => user.languages?.find(code => code === localStorage.getItem("amal-language")) || "");
   const [pinDraft, setPinDraft] = useState<{id: string; pin?: Pin}>();
   const [disclose, setDisclose] = useState<Record<string, boolean>>({});
+  const [slowTurn, setSlowTurn] = useState(false);
+  useEffect(() => {
+    if (!busy) { setSlowTurn(false); return; }
+    const timer = window.setTimeout(() => setSlowTurn(true), 8000);
+    return () => window.clearTimeout(timer);
+  }, [busy]);
   const [turnError, setTurnError] = useState("");
   const [optimistic, setOptimistic] = draft.optimistic;
   const inputFile = useRef<HTMLInputElement>(null);
@@ -230,7 +236,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   useLayoutEffect(() => {
     const panel = bottom.current?.parentElement;
     if (panel && followLatest.current) panel.scrollTop = panel.scrollHeight;
-  }, [messages.length, busy, turnError, notices[0]?.at, history.isPending, invite, invitations.data]);
+  }, [messages.length, busy, slowTurn, turnError, notices[0]?.at, history.isPending, invite, invitations.data]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -505,7 +511,8 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
             <button type="button" className="text-link" onClick={dismiss}>Cancel</button></div></div>}
         {optimistic && <div className="message user"><div className="bubble">{optimistic}</div><UserAvatar/></div>}
         {busy && <div className="message assistant"><span className="assistant-logo small"><Sparkles size={17}/></span>
-          <WaitingDots label="JanSetu is preparing a reply"/></div>}
+          {slowTurn ? <div className="bubble" role="status">This is taking longer than usual. I’m still waiting for a response.</div>
+            : <WaitingDots label="JanSetu is preparing a reply"/>}</div>}
         {turnError && <div className="message assistant"><span className="assistant-logo small"/>
           <div className="bubble" role="alert">{turnError}</div></div>}
         <div ref={bottom}/>

@@ -456,6 +456,8 @@ def test_personal_keys_are_scoped_and_used(monkeypatch):
         async def fallback(cap, provider, model, secret, *args, **kwargs):
             tried.append(model)
             if model == "openai/gpt-oss-20b":
+                if cap == "planner":
+                    return {"content": "Fetching the current priority list..."}, None
                 raise providers.ProviderError("http_429", True)
             return {"content": "Help is here."}, None
         monkeypatch.setattr(providers, "invoke", fallback)
@@ -464,6 +466,10 @@ def test_personal_keys_are_scoped_and_used(monkeypatch):
         token = providers.account_id.set(owner)
         try:
             asyncio.run(providers.run("conversation", messages=[]))
+            assert tried == [m.split(":")[1] for m in models]
+            tried.clear()
+            reply = asyncio.run(providers.run("planner", messages=[]))
+            assert reply.value["content"] == "Help is here."
         finally:
             providers.account_id.reset(token)
         assert tried == [m.split(":")[1] for m in models]
@@ -786,6 +792,7 @@ def test_department_chat_workflow(client, login, monkeypatch):
         assert response.is_success, response.text
         return response.json()
 
+    assert len(turn("show me the top priority")["items"]) == 1
     assert turn("what are the top priority works today")["items"]
     assert turn("check it in Greenview Unique Lane")["items"][0]["id"] == key
     assert "in progress" in turn("ok I have started work on this so change status of the complaint")["text"]
