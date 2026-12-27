@@ -439,13 +439,10 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
           <button type="button" disabled={busy || uploading} onClick={() => addFiles(failed)}>Retry</button>
           <button type="button" onClick={() => setFailed([])}>Dismiss</button></div>}
         {text.length >= 3800 && <small role="status">{text.length}/4000 {text.length > 4000 && "Shorten the message before sending."}</small>}
-        {!!media.length && <div className="attachments">{media.map(item =>
+        {(media.length > 0 || place) && <div className="attachments">{media.map(item =>
           <span key={item.id}>{item.mime.startsWith("image/") ? <FileImage size={15}/> : <AudioLines size={15}/>}
             {item.name}<button type="button" aria-label={`Remove ${item.name}`} disabled={busy || uploading} onClick={() => removeFile(item)}><X size={13}/></button></span>)}
-        </div>}
-        {place && <div className="location-draft" aria-label="Selected complaint location"><MapPin size={15}/><span><strong>Location</strong> {place.label}</span>
-          <button type="button" className="text-link" disabled={busy} onClick={() => setPicker(true)}>Change</button>
-          <button type="button" className="text-link" aria-label="Remove location" disabled={busy} onClick={() => setPlace(null)}>Remove</button>
+          {place && <span><MapPin size={15}/>{place.label}<button type="button" aria-label="Remove location" disabled={busy} onClick={() => setPlace(null)}><X size={13}/></button></span>}
         </div>}
         <textarea ref={composer} rows={2} readOnly={busy} aria-invalid={text.length > 4000} value={text} onChange={e => setText(e.target.value)}
           onKeyDown={e => {if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && sendReady) {e.preventDefault(); void turn();}}}
