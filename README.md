@@ -6,6 +6,10 @@ JanSetu is a multimodal civic issue reporting and closed-loop accountability pla
 
 ---
 
+
+https://amal-civicdesk.vercel.app
+
+
 ## Key Capabilities
 
 | Workspace | Capabilities |
