@@ -19,7 +19,7 @@ export type Invitation = {department: string; photos: string[]; repair_at: strin
 export type Place = {label: string; lat: number | null; lng: number | null};
 export type Preview = {id: string; description: string; location: string; department: string; urgency: string; evidence_count: number; has_coordinates?: boolean};
 export type Message = {restart?: boolean;role: "user" | "assistant"; text: string; at: string; preview?: Preview; submitted?: string;
-  needs?: string; items?: Pick<Issue,"id"|"title"|"status"|"department">[];
+  needs?: string; items?: (Pick<Issue,"id"|"title"|"status"|"department"> & {priority?: number})[];
   sources?: {document: string; section: string; text: string}[]; media_ids?: string[]};
 
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {

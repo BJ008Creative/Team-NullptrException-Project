@@ -138,7 +138,9 @@ export function SectionHead({title, children}: {title: string; children?: ReactN
 
 export function QueryState({query}: {query: {isPending: boolean; error: unknown; refetch: () => unknown}}) {
   if (query.isPending) return <p className="loading" role="status">Loading...</p>;
-  if (query.error) return <div className="panel-body" role="alert">{String(query.error instanceof Error ? query.error.message : query.error)}
+  const reason = query.error instanceof Error ? query.error.message : String(query.error);
+  if (query.error) return <div className="panel-body query-error" role="alert">
+    <span>{reason === "Failed to fetch" ? "Couldn’t load updates. Check your connection." : reason}</span>
     <Button type="button" variant="outline" onClick={() => query.refetch()}>Retry</Button></div>;
   return null;
 }

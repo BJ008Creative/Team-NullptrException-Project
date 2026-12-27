@@ -180,6 +180,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   const [language, setLanguage] = useState(() => user.languages?.find(code => code === localStorage.getItem("amal-language")) || "");
   const [pinDraft, setPinDraft] = useState<{id: string; pin?: Pin}>();
   const [disclose, setDisclose] = useState<Record<string, boolean>>({});
+  const [turnError, setTurnError] = useState("");
   const [optimistic, setOptimistic] = draft.optimistic;
   const inputFile = useRef<HTMLInputElement>(null);
   const stream = useRef<MediaStream | null>(null);
@@ -229,7 +230,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   useLayoutEffect(() => {
     const panel = bottom.current?.parentElement;
     if (panel && followLatest.current) panel.scrollTop = panel.scrollHeight;
-  }, [messages.length, busy, notices[0]?.at, history.isPending, invite, invitations.data]);
+  }, [messages.length, busy, turnError, notices[0]?.at, history.isPending, invite, invitations.data]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -261,6 +262,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
         else setMedia(current => [...current, item]);
         try {
           if (item.mime.startsWith("image/")) {
+            if (admin) continue;
             setProgress("Analysing " + file.name);
             await send(`/media/${item.id}/observe`, {});
           } else if (speech) {
@@ -276,7 +278,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
       }
     } finally { setUploading(false); setProgress(""); }
     if (!photos.length) return;
-    if (invite || text.trim() || media.length || photos.length !== selected.length || !history.data || history.error || recording || pendingAudio) {
+    if (admin || invite || text.trim() || media.length || photos.length !== selected.length || !history.data || history.error || recording || pendingAudio) {
       setMedia(current => [...current, ...photos]);
     } else await turn("", {}, {files: photos});
   }
@@ -284,7 +286,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   async function paste(event: ReactClipboardEvent<HTMLTextAreaElement>) {
     // React may replay a native event in development. Guard the event itself,
     // while leaving the browser's normal text paste untouched.
-    if (admin || handledPastes.current.has(event.nativeEvent)) return;
+    if (handledPastes.current.has(event.nativeEvent)) return;
     handledPastes.current.add(event.nativeEvent);
     const result = clipboardImages(event);
     if (result.files.length) {event.preventDefault(); await addFiles(result.files);}
@@ -385,6 +387,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
     const outgoing = value.trim();
     const outgoingMedia = shared ? shared.files ?? [] : media;
     const outgoingPlace = shared ? shared.place ?? null : place;
+    setTurnError("");
     setAnnouncement("");
     if (!outgoing && !outgoingMedia.length && !outgoingPlace && !options.text_only && !options.restart) return;
     followLatest.current = true;
@@ -402,7 +405,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
     } catch (error) {
       const files = shared?.files;
       if (files) setMedia(current => [...current, ...files]);
-      setError(err(error));
+      setTurnError(err(error));
     }
     finally {setBusy(false); setOptimistic("");}
   }
@@ -489,7 +492,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
               {message.needs === "location" && message === messages.at(-1) && <Button className="share-location" disabled={busy} onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
               {message.needs === "consistency" && message === messages.at(-1) && <Button variant="outline" disabled={busy} onClick={() => turn(text, {text_only: true})}>Continue with text only</Button>}
               {!message.submitted && !!message.items?.length && <div className="chat-issues">{message.items.map(item =>
-                <Link to={`?${new URLSearchParams({...Object.fromEntries(params), issue:item.id})}`} key={item.id}><span>{item.title || item.id}<small>{item.id} · {item.department}</small></span>
+                <Link to={`?${new URLSearchParams({...Object.fromEntries(params), issue:item.id})}`} key={item.id}><span>{item.title || item.id}<small>{item.id} · {item.department}{admin && item.priority != null ? " · Priority " + item.priority : ""}</small></span>
                   <StatusTag status={item.status}/></Link>)}</div>}
             </div>
             {message.role === "user" && <UserAvatar/>}
@@ -503,6 +506,8 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
         {optimistic && <div className="message user"><div className="bubble">{optimistic}</div><UserAvatar/></div>}
         {busy && <div className="message assistant"><span className="assistant-logo small"><Sparkles size={17}/></span>
           <WaitingDots label="JanSetu is preparing a reply"/></div>}
+        {turnError && <div className="message assistant"><span className="assistant-logo small"/>
+          <div className="bubble" role="alert">{turnError}</div></div>}
         <div ref={bottom}/>
       </div>
       <form className="composer" onSubmit={(e: FormEvent) => {e.preventDefault(); void turn();}}>
@@ -529,18 +534,17 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
             {item.name}<button type="button" aria-label={`Remove ${item.name}`} disabled={busy || uploading} onClick={() => removeFile(item)}><X size={13}/></button></span>)}
           {place && <span><MapPin size={15}/>{place.label}<button type="button" aria-label="Remove location" disabled={busy} onClick={() => setPlace(null)}><X size={13}/></button></span>}
         </div>}
-        {!admin && <div className="composer-left">
+        <div className="composer-left">
           <input type="file" ref={inputFile} accept="image/jpeg,image/png,image/webp,audio/*" multiple hidden
             onChange={e => {void addFiles(e.target.files); e.target.value = "";}}/>
           <Button type="button" variant="ghost" aria-label="Attach photo or audio" title="Attach photo or audio" disabled={busy || uploading || recording || !!pendingAudio} onClick={() => inputFile.current?.click()}><Upload size={17}/></Button>
           <Button type="button" variant="ghost" aria-label="Share location" title="Share location" onClick={() => setPicker(true)}><MapPin size={17}/></Button>
-        </div>}
+        </div>
         <textarea ref={composer} rows={1} readOnly={busy} aria-invalid={text.length > 4000} value={text} onChange={e => setText(e.target.value)} onPaste={paste}
           onKeyDown={e => {if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && sendReady) {e.preventDefault(); void turn();}}}
           aria-label="Message" placeholder={admin ? "Ask about a complaint or department work…" : "Type or Speak out your query"}/>
         <div className="composer-actions">
           <div>
-            {!admin && <>
               <Button type="button" variant="ghost" aria-label={recording ? "Stop recording" : "Record voice"} className={recording ? "recording" : ""}
                 title={speech ? "Dictate with " + speech.provider : "Speech provider required"} disabled={busy || uploading || pendingAudio || services.isPending} onClick={microphone}>{recording ? <Square size={14} fill="currentColor"/> : <Mic size={19}/>}</Button>
               <div className="speech-choice" onBlur={e => {if (!e.currentTarget.contains(e.relatedTarget)) setLanguageOpen(false);}}
@@ -553,14 +557,13 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
                     setLanguage(code); localStorage.setItem("amal-language", code); setLanguageOpen(false);
                   }}>{code ? new Intl.DisplayNames(["en"], {type:"language"}).of(code) : "Auto-detect"}</button>)}</div>}
               </div>
-            </>}
           </div>
           <Button type="submit" disabled={!sendReady} aria-label="Send message"><ArrowUp size={19}/></Button>
         </div>
       </form>
     </div>
     </div>
-    {picker && <LocationPicker value={place} onClose={() => setPicker(false)} onSave={next => {setPicker(false); void turn("", {}, {place: next}); composer.current?.focus();}}/>}
+    {picker && <LocationPicker value={place} onClose={() => setPicker(false)} onSave={next => {setPicker(false); if (admin) setPlace(next); else void turn("", {}, {place: next}); composer.current?.focus();}}/>}
     {issue && <IssueDetail id={issue} admin={admin} onClose={dismiss}/>}
 
     {invite && invitations.error && <Dialog title="Verification invitation" onClose={dismiss}><QueryState query={invitations}/></Dialog>}

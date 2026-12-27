@@ -11,6 +11,55 @@ const providers: Record<string, string> = {
 };
 type KeyStatus = Record<string, boolean>;
 
+type Models = {options: Record<string, string[]>; models: string[]};
+
+function ModelPicker({label, choices, value, onChange}: {
+  label: string; choices: Record<string, string>; value: string; onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return <div className="provider-picker" onBlur={e => {
+    if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
+  }} onKeyDown={e => {if (e.key === "Escape") setOpen(false);}}>
+    <span>{label}</span>
+    <button type="button" className="model-choice" aria-expanded={open} onClick={() => setOpen(!open)}>
+      {choices[value] || "Choose a model"}<ChevronDown size={18}/>
+    </button>
+    {open && <div className="model-options" role="group" aria-label={label}>
+      {Object.entries(choices).map(([id, name]) => <button type="button" key={id} aria-pressed={value === id}
+        onClick={() => {onChange(id); setOpen(false);}}>{name}{value === id && <Check size={16}/>}</button>)}
+    </div>}
+  </div>;
+}
+
+function ChatModels() {
+  const client = useQueryClient();
+  const query = useQuery({queryKey: ["chatModels"], queryFn: () => api<Models>("/me/chat-models")});
+  const [draft, setDraft] = useState<string[]>();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  if (query.error) return <Fault message={err(query.error)}/>;
+  if (!query.data) return null;
+  const choices = Object.fromEntries(Object.entries(query.data.options).flatMap(([id, models]) =>
+    models.map(model => [id + ":" + model, providers[id] + " · " + model])));
+  const [primary = "", backup = ""] = draft ?? query.data.models;
+  if (!Object.keys(choices).length) return <small>Save a chat provider key to choose models.</small>;
+  return <fieldset className="form provider-access" disabled={busy}>
+    <ModelPicker label="Chat model" choices={{"": "Automatic", ...choices}} value={primary}
+      onChange={id => {setDraft(id ? [id] : []); setMessage("");}}/>
+    {primary && <ModelPicker label="Fallback if unavailable" value={backup}
+      choices={{"": "None", ...Object.fromEntries(Object.entries(choices).filter(([id]) => id !== primary))}}
+      onChange={id => {setDraft(id ? [primary, id] : [primary]); setMessage("");}}/>}
+    <div className="button-line"><Button type="button" disabled={!draft} onClick={async () => {
+      setBusy(true);
+      try {
+        client.setQueryData(["chatModels"], await send<Models>("/me/chat-models", draft, "PUT"));
+        setDraft(undefined); setMessage("Model preferences saved.");
+        await client.invalidateQueries({queryKey: ["providerInfo"]});
+      } catch (e) {setMessage(err(e));} finally {setBusy(false);}
+    }}>Save models</Button><small role="status">{message}</small></div>
+  </fieldset>;
+}
+
 export function DeveloperAccess() {
   const client = useQueryClient();
   const status = useQuery({queryKey: ["personalKeys"], queryFn: () => api<KeyStatus>("/me/keys")});
@@ -44,6 +93,7 @@ export function DeveloperAccess() {
           [provider]: action === "remove" ? null : {key: key.trim()}
         }, "PUT");
         client.setQueryData(["personalKeys"], result);
+        await client.invalidateQueries({queryKey: ["chatModels"]});
         setKey("");
         setNotice(action === "remove" ? "Key removed." : "Key saved.");
         await client.invalidateQueries({queryKey: ["providerInfo"]});
@@ -52,7 +102,7 @@ export function DeveloperAccess() {
     finally {setBusy(false);}
   }
 
-  return <form className="form provider-access" onSubmit={e => {e.preventDefault(); void apply("save");}}>
+  return <><form className="form provider-access" onSubmit={e => {e.preventDefault(); void apply("save");}}>
     <div className="provider-picker" onBlur={e => {
       if (!e.currentTarget.contains(e.relatedTarget)) setOpen(false);
     }} onKeyDown={e => {
@@ -85,5 +135,5 @@ export function DeveloperAccess() {
       </>}
       <small role="status">{busy ? "Please wait…" : notice}</small>
     </div>
-  </form>;
+  </form><ChatModels/> </>;
 }

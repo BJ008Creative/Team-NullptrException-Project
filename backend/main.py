@@ -18,7 +18,7 @@ from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
-from . import agent, approval, providers
+from . import admin_chat, agent, approval, providers
 from .db import (
     DEMO, ROOT, SERVERLESS, AdminInviteUse, Membership, MediaPayload, Audit, Complaint, Content, Conversation, ChatThread, Draft, Evidence, LoginSession, Media,
     Notification, Operation, Preference, Report, ProviderSetting, Session, User, Verification, now,
@@ -585,7 +585,12 @@ async def chat(payload: Chat, request: Request, db: Db, user: Account):
     citizen = user.role == "citizen"
     if citizen and not SUBMIT.fullmatch(text) and (match := REPAIR.fullmatch(text)):
         return await repair_in_chat(db, user, payload, request, match)
-    if citizen and SUBMIT.fullmatch(text) and not (payload.place or payload.media_ids):
+    result = None
+    if user.role == "admin" and not payload.restart:
+        result = await admin_chat.handle(db, user, convo, payload, request, check_repair_photo, apply_action, SUBMIT)
+    if result is not None:
+        pass
+    elif citizen and SUBMIT.fullmatch(text) and not (payload.place or payload.media_ids):
         waiting = (convo.pending or {}).get("waiting")
         last = convo.messages[-1] if convo.messages and not payload.restart else {}
         preview = last.get("preview")
@@ -681,6 +686,12 @@ def existing_operation(db, user, request, payload):
 
 @app.post("/api/complaints/{key}/actions")
 def act(key: str, payload: Action, request: Request, db: Db, user: Account):
+    result = apply_action(key, payload, request, db, user)
+    db.commit()
+    return result
+
+
+def apply_action(key, payload, request, db, user):
     op, digest, previous = existing_operation(db, user, request, payload)
     if previous:
         return previous.result
@@ -754,7 +765,6 @@ def act(key: str, payload: Action, request: Request, db: Db, user: Account):
         }[action], "items": [agent.slim(issue_json(db, issue))]}
         agent.persist_response(db, user, conversation(db, user, True, request.query_params.get("thread", "main")), payload.note if request.url.path == "/api/chat" else action.capitalize(), reply)
     db.add(Operation(user_id=user.id, id=op, fingerprint=digest, result=result))
-    db.commit()
     return result
 
 
@@ -804,6 +814,12 @@ def return_repair(key: str, event_id: int, db: Db, user: Account):
 
 @app.post("/api/complaints/{key}/repair-check/{media_id}")
 async def repair_check(key: str, media_id: str, db: Db, user: Account):
+    result = await check_repair_photo(key, media_id, db, user)
+    db.commit()
+    return result
+
+
+async def check_repair_photo(key, media_id, db, user):
     require(user, "admin")
     issue = get_issue(db, user, key)
     if issue.status not in {"NotResolved", "WorkInProgress"}:
@@ -824,11 +840,10 @@ async def repair_check(key: str, media_id: str, db: Db, user: Account):
     reason = next(iter(assessment["observations"] or assessment["limitations"]), "")
     result = {"passed": passed, "message": reason, "comparison": assessment["comparison"]}
     if passed:
-        db.add(Operation(user_id=user.id, id=receipt, fingerprint=digest, result=result))
         try:
-            db.commit()
+            with db.begin_nested():
+                db.add(Operation(user_id=user.id, id=receipt, fingerprint=digest, result=result))
         except IntegrityError:
-            db.rollback()
             if not db.get(Operation, (user.id, receipt)):
                 raise
     return result
@@ -969,6 +984,27 @@ def read_notifications(db: Db, user: Account):
     return {"ok": True}
 
 
+@app.get("/api/me/chat-models")
+def chat_models(db: Db, user: Account):
+    pref = db.get(ProviderSetting, providers.personal_id(user.id, "chat"))
+    return {"options": providers.chat_options(db, user.id), "models": pref.data["models"] if pref else []}
+
+
+@app.put("/api/me/chat-models")
+def save_chat_models(models: list[str], db: Db, user: Account):
+    allowed = {f"{provider}:{model}" for provider, names in providers.chat_options(db, user.id).items()
+               for model in names}
+    if len(models) > 2 or len(set(models)) != len(models) or not set(models) <= allowed:
+        bad("Choose different chat models with available keys.", 422)
+    pref = providers.personal_id(user.id, "chat")
+    if models:
+        db.merge(ProviderSetting(id=pref, data={"models": models}))
+    elif row := db.get(ProviderSetting, pref):
+        db.delete(row)
+    db.commit()
+    return chat_models(db, user)
+
+
 @app.get("/api/me/keys")
 def personal_keys(db: Db, user: Account):
     return {name: bool(db.get(ProviderSetting, providers.personal_id(user.id, name)))
@@ -991,6 +1027,9 @@ def update_personal_keys(payload: dict[str, Credential | None], request: Request
             row = db.get(ProviderSetting, key_id)
             if row:
                 db.delete(row)
+                pref = db.get(ProviderSetting, providers.personal_id(user.id, "chat"))
+                if pref and any(m.startswith(name + ":") for m in pref.data["models"]):
+                    db.delete(pref)
         else:
             encrypted = providers.cipher().encrypt(credential.key.encode()).decode()
             db.merge(ProviderSetting(id=key_id, secret=encrypted))

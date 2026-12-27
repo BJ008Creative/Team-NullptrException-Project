@@ -245,6 +245,16 @@ async def invoke(cap, provider, model, key, url, settings, *, messages=None, too
     return message, raw.get("usage")
 
 
+def chat_options(db, owner):
+    options = {}
+    for provider, models in MODELS.items():
+        names = [name for name in models if all(compatible(cap, provider, name)
+                 for cap in ("conversation", "planner", "classifier"))]
+        if names and (db.get(ProviderSetting, personal_id(owner, provider)) or key_and_url(db, provider)[0]):
+            options[provider] = names
+    return options
+
+
 def credentials_for(db, cap):
     settings = route(db, cap)
     candidates = [(settings.provider, settings.model)]
@@ -257,6 +267,21 @@ def credentials_for(db, cap):
         rows = db.query(ProviderSetting).filter(ProviderSetting.id.in_(ids)).all()
         personal = {ids[row.id]: row.secret for row in rows if row.secret}
     credentials = []
+    if owner and cap in {"conversation", "planner", "classifier", "summary", "jev"}:
+        preference = db.get(ProviderSetting, personal_id(owner, "chat"))
+        if preference:
+            for choice in preference.data["models"]:
+                provider, model = choice.split(":", 1)
+                if not compatible(cap, provider, model):
+                    continue
+                if provider in personal:
+                    secret = cipher().decrypt(personal[provider].encode()).decode()
+                    url = PROVIDERS[provider][0]
+                else:
+                    secret, url = key_and_url(db, provider)
+                if secret:
+                    credentials.append((provider, model, secret, url))
+            return settings, credentials
     if personal:
         # Prefer the configured model, then another compatible personal provider.
         choices = dict(candidates)
@@ -311,7 +336,7 @@ async def run(cap, **kwargs):
             log_call(cap, provider, model, began, fallback, last.category)
             if not last.retryable:
                 raise last
-            if attempt < settings.retries and last.category not in {"http_401", "http_403", "http_404", "invalid_response", "tool_use_failed"}:
+            if attempt < settings.retries and index + 1 == len(credentials) and last.category not in {"http_401", "http_403", "http_404", "invalid_response", "tool_use_failed"}:
                 await asyncio.sleep(.3 * (attempt + 1))
             else:
                 break
