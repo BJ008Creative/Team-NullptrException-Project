@@ -702,6 +702,60 @@ def test_chat_repair_and_voice_guard(client, login):
         validate_speech({"text": "저걸 가보", "language": "korean"}, {"languages": "en,hi,bn"})
     validate_speech({"text": "জল খাবো", "language": "bengali"}, {"languages": "en,hi,bn"})
 
+def test_natural_language_close_selects_report_and_checks_eligibility(client, login):
+    resident = {"name": "Repair Reporter", "email": "natural-close@example.test", "password": "NaturalCloseTest2026"}
+    assert client.post("/api/auth/register", json=resident).is_success
+    pothole = report(client, {"label": "Quartz Repair Boulevard"})
+    lamp = report(client, {"label": "Topaz Lantern Avenue"}, description="Broken streetlight on the pavement")
+    login("roads")
+    assert act(client, pothole, "resolve", "Road patched", [photo(client)]).is_success
+    login("lighting")
+    staff_photo = photo(client)
+    assert act(client, lamp, "resolve", "Lamp replaced", [staff_photo]).is_success
+    assert client.post("/api/auth/login", json={key: resident[key] for key in ("email", "password")}).is_success
+    prompt = "Yeah, the issue with the complaint I reported about the potholes is fixed so you can close it."
+    assert client.post("/api/chat", json={"text": prompt, "media_ids": [staff_photo]}).status_code == 422
+    assert client.get(f"/api/complaints/{pothole}").json()["status"] == "AdminVerified"
+    supporting_photo = photo(client)
+    reply = chat(client, text=prompt, media_ids=[supporting_photo])
+    assert "supporting photos were saved" in reply["text"]
+    assert reply["items"][0]["id"] == pothole
+    assert reply["items"][0]["status"] == "Completed"
+    assert client.get(f"/api/complaints/{lamp}").json()["status"] == "AdminVerified"
+    assert "already closed" in chat(client, text=prompt)["text"]
+    login("roads")
+    evidence = client.get(f"/api/complaints/{pothole}").json()["evidence"]
+    assert any(row["kind"] == "confirmation" and row["media_id"] == supporting_photo for row in evidence)
+    assert client.get(f"/api/media/{supporting_photo}").is_success
+    login("neighbor")
+    assert client.get(f"/api/media/{supporting_photo}").status_code == 404
+    assert client.post("/api/chat", json={"text": f"The repair is fixed, please close {lamp}."}).status_code == 409
+
+
+def test_natural_language_close_requests_selection_and_ignores_uncertainty(client, login):
+    from backend.main import repair_command
+
+    assert repair_command("If the pothole is fixed, can you close it?") is None
+    assert repair_command("The pothole is not fixed, don't close it.")[0] == "dispute"
+    assert repair_command("The pothole is fixed, but please keep my case open.") is None
+    resident = {"name": "Multiple Repairs", "email": "repair-choices@example.test", "password": "RepairChoicesTest2026"}
+    assert client.post("/api/auth/register", json=resident).is_success
+    keys = [report(client, {"label": location}) for location in ("Birch Lane", "Cedar Lane")]
+    login("roads")
+    for key in keys:
+        assert act(client, key, "resolve", "Road patched", [photo(client)]).is_success
+    assert client.post("/api/auth/login", json={key: resident[key] for key in ("email", "password")}).is_success
+    supporting_photo = photo(client)
+    reply = chat(client, text="My pothole complaint is fixed. You can close it now.", media_ids=[supporting_photo])
+    assert set(reply["repair_choices"]) == set(keys)
+    assert all(client.get(f"/api/complaints/{key}").json()["status"] == "AdminVerified" for key in keys)
+    closed = chat(client, text=keys[0])
+    assert closed["items"][0]["id"] == keys[0]
+    assert closed["items"][0]["status"] == "Completed"
+    evidence = client.get(f"/api/complaints/{keys[0]}").json()["evidence"]
+    assert any(row["kind"] == "confirmation" and row["media_id"] == supporting_photo for row in evidence)
+
+
 def test_community_chat_verification(client, login):
     login("citizen")
     key = report(client, {"label": "Synthetic Chat Junction", "lat": 40.735, "lng": -73.98})
@@ -856,8 +910,6 @@ def test_all_23_tools_exposed_and_llm_can_run_repair_workflow(client, login, mon
         step["n"] += 1
         if step["n"] == 1:
             return providers.Result({"tool_calls": [
-                {"id": "c1", "type": "function", "function": {
-                    "name": "start_work", "arguments": json.dumps({"complaint_id": key})}},
                 {"id": "c2", "type": "function", "function": {
                     "name": "verify_repair_images", "arguments": json.dumps({"complaint_id": key, "media_id": after_photo})}},
             ]}, "test", "test")
@@ -870,6 +922,7 @@ def test_all_23_tools_exposed_and_llm_can_run_repair_workflow(client, login, mon
 
     monkeypatch.setattr(providers, "run", fake_run)
     thread = "/api/chat?thread=" + client.post("/api/chat/threads").json()["id"]
+    assert client.post(thread, json={"text": f"Start work on {key}"}).is_success
     first = client.post(thread, json={"text": f"We resurfaced {key} using media {after_photo}. Take care of the rest."})
     assert first.is_success, first.text
     body = first.json()

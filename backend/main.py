@@ -536,33 +536,90 @@ REPAIR = re.compile(
     r"(?: (?:for )?(?P<last>CV-[A-F0-9]{4,8}))?(?:[,:-] +(?P<note>.+))?[.! ]*", re.I)
 
 
-async def repair_in_chat(db, user, payload, request, match):
-    own = set(db.scalars(query_queue(db, user).where(Complaint.status == "AdminVerified")
-                         .with_only_columns(Complaint.id)))
+REPAIR_POSITIVE = re.compile(r"\b(?:fixed|resolved|repaired|sorted out|taken care of)\b", re.I)
+REPAIR_UNCERTAIN = re.compile(
+    r"\?|\b(?:not|never|isn['’]t|wasn['’]t|hasn['’]t|haven['’]t|aren['’]t|unfixed|unresolved|"
+    r"still broken|maybe|might|probably|unsure|seems?|appears?|if|when|until|after|wish|would|could be|should be|needs?|but|however)\b|"
+    r"\b(?:do|don['’]t)\s+not\s+close\b|\bdon['’]t\s+close\b", re.I)
+REPAIR_CLOSE = re.compile(r"\b(?:close|complete|mark (?:it|this|the complaint) as (?:fixed|resolved))\b", re.I)
+
+
+def repair_command(text):
+    ids = {key.upper() for key in agent.ID_PATTERN.findall(text)}
+    direct_close = re.match(r"^(?:please )?close (?:it\b|(?:my|the|this|that) (?:complaint|report)\b|CV-)", text, re.I)
+    match = REPAIR.fullmatch(text)
+    if not REPAIR_UNCERTAIN.search(text) and (direct_close or (REPAIR_POSITIVE.search(text) and REPAIR_CLOSE.search(text))):
+        action, note, description = "confirm", text, text
+    elif match and not SUBMIT.fullmatch(text):
+        phrase = match["action"].lower()
+        action = ("community" if "community" in phrase else
+                  "dispute" if phrase.endswith(("not fixed", "still broken", "unresolved", "not resolved", "dispute")) else "confirm")
+        if action == "confirm" and REPAIR_UNCERTAIN.search(text):
+            return None
+        note, description = match["note"] or text, ""
+    else:
+        return None
+    if len(ids) > 1 or (match and match["first"] and match["last"]):
+        bad("Please verify one complaint at a time.", 422)
+    return action, next(iter(ids), None), note, description
+
+
+def repair_subjects(text):
+    ignored = set("i it is was my about for the an this that issue problem complaint report reported "
+                  "fixed resolved repaired sorted out taken care of close complete mark as "
+                  "yeah yes thank thanks so now please can you and go ahead has have been were to at near on".split())
+    return {word.removesuffix("s") for word in re.findall(r"[^\W_]+", text.casefold()) if word not in ignored}
+
+
+async def repair_in_chat(db, user, payload, request, convo, command):
+    action, key, note, description = command
+    own = {row.id: row for row in db.scalars(query_queue(db, user))}
     invites = {v.complaint_id: v.id for v in db.scalars(select(Verification).join(
         Complaint, Complaint.id == Verification.complaint_id).where(
         Verification.citizen_id == user.id, Verification.state == "pending",
         Verification.expires_at > now(), Complaint.status == "AdminVerified"))}
-    targets = own | invites.keys()
-    key = (match["first"] or match["last"] or "").upper()
-    if match["first"] and match["last"]:
-        bad("Please verify one complaint at a time.", 422)
-    if not key:
-        if len(targets) != 1:
-            bad("Include the complaint ID. Awaiting verification: " + ", ".join(sorted(targets))
-                if targets else "No repairs are awaiting your verification.", 422)
+    targets = {row.id for row in own.values() if row.status == "AdminVerified"} | invites.keys()
+    if not key and description:
+        words = repair_subjects(description)
+        location = re.search(r"\b(?:at|near|on) +(.+?)(?=\s+(?:is|was|were|has|have|so|and|please|fixed)\b|[,.!;]|$)", description, re.I)
+        named_place = location[1].strip().casefold() if location else None
+        scores = {row.id: len(words & repair_subjects(f"{row.title} {row.description} {row.location}"))
+                  for row in own.values() if not named_place or named_place in row.location.casefold()}
+        if words:
+            best = max(scores.values(), default=0)
+            matches = [id for id, score in scores.items() if best and score == best]
+            if len(matches) == 1:
+                key = matches[0]
+            elif matches:
+                targets &= set(matches)
+        elif len(targets) == 1:
+            key = next(iter(targets))
+    elif not key and len(targets) == 1:
         key = next(iter(targets))
+    if not key and action == "confirm" and targets:
+        media_for(db, user, payload.media_ids, mime="image/")
+        choices = sorted(targets)
+        result = {"text": "Which complaint should I close? Reply with one of these IDs: " + ", ".join(choices) + ".",
+                  "repair_choices": choices, "items": [agent.slim(issue_json(db, own[id])) for id in choices if id in own]}
+        reply = agent.persist_response(db, user, convo, payload.text.strip(), result, payload.media_ids)
+        db.commit()
+        return reply
+    if not key:
+        bad("Include the complaint ID. Awaiting verification: " + ", ".join(sorted(targets))
+            if targets else "No repairs are awaiting your verification.", 422)
     if key not in targets:
+        if action == "confirm" and key in own and own[key].status == "Completed":
+            result = {"text": f"{key} is already closed.", "items": [agent.slim(issue_json(db, own[key]))]}
+            reply = agent.persist_response(db, user, convo, payload.text.strip(), result)
+            db.commit()
+            return reply
         bad("That repair is not awaiting your verification.", 409)
-    phrase = match["action"].lower()
-    action = ("community" if "community" in phrase else
-              "dispute" if phrase.endswith(("not fixed", "still broken", "unresolved", "not resolved", "dispute")) else "confirm")
-    note = match["note"] or payload.text.strip()
     if key in own:
-        if action != "dispute" and payload.media_ids:
-            bad("Only disputes need supporting attachments. Remove the files to continue.", 422)
-        receipt = act(key, Action(action=action, approved=True, note=note, media_ids=payload.media_ids),
-                               request, db, user)
+        if action == "community" and payload.media_ids:
+            bad("Remove the attachments before requesting community verification.", 422)
+        act(key, Action(action=action, approved=True, note=note, media_ids=payload.media_ids),
+            request, db, user)
+        return convo.messages[-1]
     else:
         if action == "community":
             bad("You already have an invitation to verify this repair.", 422)
@@ -585,14 +642,23 @@ async def chat(payload: Chat, request: Request, db: Db, user: Account):
     repair_old_preview(db, user, convo)
     text = payload.text.strip()
     citizen = user.role == "citizen"
-    if citizen and not SUBMIT.fullmatch(text) and (match := REPAIR.fullmatch(text)):
-        return await repair_in_chat(db, user, payload, request, match)
+    if citizen:
+        last = convo.messages[-1] if convo.messages and not payload.restart else {}
+        choices = last.get("repair_choices", [])
+        selected = text.rstrip(".! ").upper()
+        if selected in choices and not payload.media_ids:
+            payload = payload.model_copy(update={"media_ids": convo.messages[-2].get("media_ids", [])})
+        command = ("confirm", selected, text, "") if selected in choices else repair_command(text)
+        if command:
+            return await repair_in_chat(db, user, payload, request, convo, command)
     result = None
-    if user.role == "admin" and not payload.restart:
+    awaiting_tool = bool(convo.messages and not payload.restart and convo.messages[-1].get("tool_approval")
+                         and SUBMIT.fullmatch(text) and not (payload.place or payload.media_ids))
+    if user.role == "admin" and not payload.restart and not awaiting_tool:
         result = await admin_chat.handle(db, user, convo, payload, request, check_repair_photo, apply_action, SUBMIT)
     if result is not None:
         pass
-    elif citizen and SUBMIT.fullmatch(text) and not (payload.place or payload.media_ids):
+    elif citizen and not awaiting_tool and SUBMIT.fullmatch(text) and not (payload.place or payload.media_ids):
         waiting = (convo.pending or {}).get("waiting")
         last = convo.messages[-1] if convo.messages and not payload.restart else {}
         preview = last.get("preview")
@@ -630,7 +696,7 @@ async def chat(payload: Chat, request: Request, db: Db, user: Account):
             "submit_pattern": SUBMIT,
         }
         state = await agent.create_graph(db, user, convo, tool_handlers=tool_handlers).ainvoke(
-            {"request": payload}, {"recursion_limit": 20})
+            {"request": payload}, {"recursion_limit": 24})
         convo.pending = state.get("pending")
         result = state["result"]
     reply = agent.persist_response(db, user, convo, payload.text.strip(), result, payload.media_ids, restart=payload.restart)
@@ -755,9 +821,12 @@ def apply_action(key, payload, request, db, user):
             if issue.status != "AdminVerified":
                 bad("This complaint is not awaiting verification.", 409)
             if action == "confirm":
+                if any(not item.mime.startswith("image/") for item in media):
+                    bad("Use photos as supporting evidence for a repair confirmation.", 422)
+                refs = attach(db, issue, media, "confirmation")
                 approval.resume(db, "resolution", str(resolution_event(db, issue).id), "confirm")
-                transition(db, user, issue, "Completed", "A reporter confirmed the repair.")
-                audit(db, user, "citizen_confirmed", issue.id)
+                transition(db, user, issue, "Completed", "A reporter confirmed the repair.", refs)
+                audit(db, user, "citizen_confirmed", issue.id, evidence=refs)
             elif action == "dispute":
                 if not note:
                     bad("Describe what still needs repair.", 422)
@@ -772,10 +841,13 @@ def apply_action(key, payload, request, db, user):
     audit(db, user, action, issue.id, **result)
     if user.role == "citizen" and not getattr(request, "is_tool_call", False):
         reply = {"text": f"{issue.id} · " + {
-            "confirm": "Repair confirmed. The complaint is complete.", "dispute": "Dispute recorded. The issue was reopened.",
+            "confirm": "Repair confirmed. The complaint is closed (Completed).", "dispute": "Dispute recorded. The issue was reopened.",
             "community": "Nearby opted-in citizens were invited to verify the repair.", "evidence": "Evidence was added."
         }[action], "items": [agent.slim(issue_json(db, issue))]}
-        agent.persist_response(db, user, conversation(db, user, True, request.query_params.get("thread", "main")), payload.note if request.url.path == "/api/chat" else action.capitalize(), reply)
+        if action == "confirm" and media:
+            reply["text"] += " Your supporting photos were saved."
+        agent.persist_response(db, user, conversation(db, user, True, request.query_params.get("thread", "main")),
+                               payload.note if request.url.path == "/api/chat" else action.capitalize(), reply, payload.media_ids)
     db.add(Operation(user_id=user.id, id=op, fingerprint=digest, result=result))
     return result
 

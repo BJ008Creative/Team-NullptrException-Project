@@ -105,6 +105,8 @@ class State(TypedDict, total=False):
     work_area: str
     tool_items: list
     pending_repair: dict | None
+    tool_approval: dict | None
+    tool_command: dict | None
 
 
 def definition(name, summary, fields=None, required=()):
@@ -173,6 +175,7 @@ ALL_TOOLS = [
     tool_def("confirm_repair", "[Citizen only] Confirm an AdminVerified repair to mark it Completed. Set confirmed=true only after explicit citizen confirmation.",
              {"complaint_id": {"type": "string"},
               "note": {"type": "string"},
+              "media_ids": {"type": "array", "items": {"type": "string"}},
               "confirmed": {"type": "boolean"}}, ("complaint_id",)),
     tool_def("dispute_repair", "[Citizen only] Dispute an AdminVerified repair to reopen it as NotResolved.",
              {"complaint_id": {"type": "string"},
@@ -196,10 +199,53 @@ ALL_TOOLS = [
     tool_def("mark_notifications_read", "Mark all unread in-app notifications for the current user as read."),
 ]
 
-CONFIRM_WORDS = re.compile(
-    r"\b(?:yes|yeah|yep|sure|ok(?:ay)?|confirm|approved?|submit|go ahead|proceed|do it|please submit|send it|हाँ|हां|जमा कर दो|सबमिट करो|জমা দিন)\b",
-    re.I,
-)
+TOOL_SCHEMAS = {tool["function"]["name"]: tool["function"]["parameters"] for tool in ALL_TOOLS}
+MUTATING_TOOLS = {
+    "start_work", "escalate_complaint", "return_unchecked_repair", "add_follow_up_evidence",
+    "confirm_repair", "dispute_repair", "request_community_verification",
+    "submit_community_verification", "publish_public_pin", "mark_notifications_read",
+}
+
+
+def valid_value(value, schema):
+    kind = schema["type"]
+    if kind == "string":
+        return isinstance(value, str) and 0 < len(value.strip()) <= 4000 and value in schema.get("enum", [value])
+    if kind == "boolean":
+        return isinstance(value, bool)
+    if kind == "array":
+        return isinstance(value, list) and 0 < len(value) <= 8 and all(valid_value(item, schema["items"]) for item in value)
+    numeric_type = (int,) if kind == "integer" else (int, float)
+    return type(value) in numeric_type and schema.get("minimum", -1e9) <= value <= schema.get("maximum", 1e9)
+
+
+def parse_tool_args(name, raw):
+    args = json.loads(raw or "{}")
+    schema = TOOL_SCHEMAS[name]
+    fields = schema["properties"]
+    if (not isinstance(args, dict) or not set(schema["required"]) <= args.keys() or not args.keys() <= fields.keys()
+            or not all(valid_value(value, fields[key]) for key, value in args.items())):
+        raise ValueError("Invalid tool arguments")
+    return args
+
+
+def proposed_action(name, args):
+    return {"name": name, "args": {k: v for k, v in args.items() if k != "confirmed"}}
+
+
+def proposal_text(proposal):
+    name, args = proposal["name"], proposal["args"]
+    label = {"return_unchecked_repair": "return the repair to the department queue",
+             "submit_resolution": "submit the repair for reporter verification",
+             "confirm_repair": "confirm and close the complaint",
+             "dispute_repair": "dispute and reopen the complaint"}.get(name, name.replace("_", " "))
+    target = args.get("complaint_id") or args.get("invitation_id") or ""
+    note = args.get("reason") or args.get("feedback") or args.get("note") or ""
+    pin = f' at {args["lat"]}, {args["lng"]}' if name == "publish_public_pin" else ""
+    outcome = f' as {args["outcome"]}' if name == "submit_community_verification" else ""
+    photos = f' with {len(args["media_ids"])} attachment(s)' if args.get("media_ids") else ""
+    description = f"{label.capitalize()} {target}{pin}{outcome}{photos}".strip()
+    return f"{description}. {note + ' ' if note else ''}Reply yes to confirm."
 
 
 def _tool_request(request, call_id, user_id):
@@ -324,6 +370,11 @@ def create_graph(db, user, conversation, tool_handlers=None):
     async def classify(state):
         description = state["text"]
         previous = conversation.messages[-1] if conversation.messages and not state["request"].restart else {}
+        pending_tool = previous.get("tool_approval")
+        pattern = handlers.get("submit_pattern")
+        if pending_tool and pattern and pattern.fullmatch(state["original"].strip()) and not (state["request"].media_ids or state["request"].place):
+            return {"tool_command": pending_tool, "decision": {"intent": "complaint_tracking"}}
+        previous = conversation.messages[-1] if conversation.messages and not state["request"].restart else {}
         if (user.role == "admin" and previous.get("needs") == "work_area"
                 and 3 <= len(description) <= 100 and "?" not in description):
             return {"work_area": description, "decision": {"intent": "cross_department_query", "category": "unknown"}}
@@ -376,6 +427,8 @@ def create_graph(db, user, conversation, tool_handlers=None):
         return {"decision": decision, "source": source, "text": description, "normalization": normalization}
 
     def choose(state):
+        if state.get("tool_command"):
+            return "context"
         request = state["request"]
         continuing = state["pending"] and (request.place or request.media_ids or request.text_only)
         evidence_first = not state["text"] and (request.place or request.media_ids)
@@ -492,6 +545,24 @@ def create_graph(db, user, conversation, tool_handlers=None):
         return ordered
 
     async def planner(state):
+        if state.get("tool_command"):
+            command = state["tool_command"]
+            if not state["iterations"]:
+                return {"calls": [{"id": conversation.messages[-1]["content_id"], "function": {
+                    "name": command["name"], "arguments": json.dumps(command["args"]),
+                }}]}
+            value = json.loads(state["messages"][-1]["content"])
+            result = {"text": value.get("error") or value.get("message") or
+                      f'{command["name"].replace("_", " ").capitalize()} completed.'}
+            if state.get("tool_items"):
+                result["items"] = state["tool_items"]
+            return {"calls": [], "result": result}
+        if state.get("tool_approval"):
+            proposal = state["tool_approval"]
+            result = {"text": proposal_text(proposal), "tool_approval": proposal}
+            if state.get("pending_repair"):
+                result["repair"] = state["pending_repair"]
+            return {"calls": [], "result": result}
         tools = available(state)
         intent = state["decision"]["intent"]
         maxed = state["iterations"] >= LIMIT
@@ -543,7 +614,7 @@ def create_graph(db, user, conversation, tool_handlers=None):
                 area = state.get("work_area") or (place[1] if place else "")
                 if not area:
                     return {"calls": [], "result": {"text": "Which street or area should I check?", "needs": "work_area"}}
-                args = {"area": area, "category": None if state["decision"]["category"] == "unknown" else state["decision"]["category"]}
+                args = {"area": area, **({"category": state["decision"]["category"]} if state["decision"]["category"] != "unknown" else {})}
                 return {"calls": [{"id": "local-lookup", "function": {"name": "find_cross_department_work", "arguments": json.dumps(args)}}]}
             if intent.startswith("complaint_"):
                 match = ID_PATTERN.search(state["text"])
@@ -557,20 +628,23 @@ def create_graph(db, user, conversation, tool_handlers=None):
                 answer = "The conversation provider is unavailable. I can still help with civic reports and prototype policy questions."
             return {"calls": [], "result": {"text": answer, "sources": state["context"]}}
 
-    async def execute(state):
-        names = {tool["function"]["name"] for tool in available(state)}
+    async def execute(state, node_name):
         output = []
         collected_items = list(state.get("tool_items") or [])
         pending_repair = state.get("pending_repair")
         recent = [] if state["request"].restart else conversation.messages[-10:]
         last_assistant = next((m for m in reversed(recent) if m.get("role") == "assistant"), {})
         last_repair = last_assistant.get("repair") or {}
-        latest_text = (state.get("original") or state.get("text") or "").strip()
-        user_confirmed = bool(
-            (handlers.get("submit_pattern") and handlers["submit_pattern"].fullmatch(latest_text))
-            or CONFIRM_WORDS.search(latest_text)
-        )
         req = handlers.get("request")
+        pattern = handlers.get("submit_pattern")
+        user_confirmed = bool(pattern and pattern.fullmatch(state["original"].strip())
+                              and not (state["request"].media_ids or state["request"].place))
+        tool_approval = state.get("tool_approval")
+        remaining = state["calls"][1:]
+        allowed_media = set(re.findall(r"\b[a-f0-9]{32}\b", state["original"])) | set(state["request"].media_ids) | set(last_repair.get("photos", []))
+        allowed_media.update(state.get("pending_repair", {}).get("photos", []) if state.get("pending_repair") else [])
+        if state.get("tool_command"):
+            allowed_media.update(state["tool_command"]["args"].get("media_ids", []))
 
         def track_item(item):
             if isinstance(item, dict) and "id" in item and not any(x.get("id") == item["id"] for x in collected_items):
@@ -582,15 +656,31 @@ def create_graph(db, user, conversation, tool_handlers=None):
                 raise HTTPException(503, f"Tool handler '{key}' is unavailable in this context.")
             return fn
 
-        for item in state["calls"]:
-            call_id = item.get("id", "invalid")
+        for item in state["calls"][:1]:
+            call_id = item.get("id", "invalid") if isinstance(item, dict) else "invalid"
             try:
                 function = item["function"]
                 name = function["name"]
-                args = json.loads(function["arguments"] or "{}")
-                if name not in names or not isinstance(args, dict):
+                if name not in TOOL_SCHEMAS or name != node_name:
                     raise ValueError("Tool unavailable")
-                if name == "get_complaint":
+                args = parse_tool_args(name, function["arguments"])
+                description = next(tool["function"]["description"] for tool in ALL_TOOLS if tool["function"]["name"] == name)
+                if ((description.startswith("[Admin only]") and user.role != "admin")
+                        or (description.startswith("[Citizen only]") and user.role != "citizen")):
+                    raise HTTPException(403, "This action is unavailable for your account.")
+                if (set(args.get("media_ids", [])) | ({args["media_id"]} if "media_id" in args else set())) - allowed_media:
+                    raise HTTPException(422, "Attach the evidence in this chat before using it.")
+                if name in MUTATING_TOOLS and proposed_action(name, args) != state.get("tool_command"):
+                    if args.get("complaint_id"):
+                        get_issue(db, user, args["complaint_id"])
+                    if name == "submit_community_verification":
+                        invitation = db.get(Verification, args["invitation_id"])
+                        if not invitation or invitation.citizen_id != user.id:
+                            raise HTTPException(404, "Verification invitation not found.")
+                    if not tool_approval:
+                        tool_approval = proposed_action(name, args)
+                    value = {"status": "confirmation_required", "message": "Ask for approval before applying this action."}
+                elif name == "get_complaint":
                     if not isinstance(args.get("id"), str):
                         raise ValueError("Invalid id")
                     issue = get_issue(db, user, args["id"])
@@ -705,7 +795,7 @@ def create_graph(db, user, conversation, tool_handlers=None):
                     mid = str(args["media_id"])
                     value = await check_fn(cid, mid, db, user)
                     if value.get("passed"):
-                        photos = list(dict.fromkeys([*(last_repair.get("photos") if last_repair.get("id") == cid else []), mid]))
+                        photos = list(dict.fromkeys([*(last_repair.get("photos", []) if last_repair.get("id") == cid else []), mid]))
                         pending_repair = {"id": cid, "photos": photos, "summary": value.get("message", ""), "ready": True}
                     elif not value.get("manual"):
                         pending_repair = {"id": cid, "photos": [mid]}
@@ -745,8 +835,11 @@ def create_graph(db, user, conversation, tool_handlers=None):
                             saved = db.get(Operation, (user.id, "vlm:" + digest[:32]))
                             if not saved or saved.fingerprint != digest or not saved.result.get("passed"):
                                 raise HTTPException(409, f"Run verify_repair_images for {img.id} on {cid} before submitting.")
-                    if not (args.get("confirmed") is True and user_confirmed):
+                    if not (state.get("tool_command") or (user_confirmed and last_repair.get("ready")
+                            and last_repair.get("id") == cid and last_repair.get("photos") == media_ids
+                            and last_repair.get("summary") == note)):
                         pending_repair = {"id": cid, "photos": media_ids, "summary": note, "ready": True}
+                        tool_approval = tool_approval or proposed_action(name, args)
                         value = {
                             "status": "confirmation_required",
                             "complaint_id": cid,
@@ -758,7 +851,7 @@ def create_graph(db, user, conversation, tool_handlers=None):
                         res = apply_fn(cid, Action(action="resolve", approved=True, note=note, media_ids=media_ids),
                                        _tool_request(req, call_id, user.id), db, user)
                         pending_repair = None
-                        value = {**res, "message": "Repair submitted for citizen/community verification. Final closure requires citizen or authorized community verification."}
+                        value = {**res, "message": f"Repair submitted for {cid}. It is now awaiting verification by the reporter or an authorized community verifier."}
                         track_item(slim(issue_json(db, get_issue(db, user, cid))))
                 elif name == "escalate_complaint":
                     if user.role != "admin":
@@ -801,14 +894,11 @@ def create_graph(db, user, conversation, tool_handlers=None):
                     issue = get_issue(db, user, cid)
                     if issue.status != "AdminVerified":
                         raise HTTPException(409, "This complaint is not awaiting verification.")
-                    if not (args.get("confirmed") is True and user_confirmed):
-                        value = {"status": "confirmation_required", "complaint_id": cid,
-                                 "message": "Ask the citizen to explicitly confirm that the repair is complete before closing this complaint."}
-                    else:
-                        apply_fn = require_handler("apply_action")
-                        value = apply_fn(cid, Action(action="confirm", approved=True, note=str(args.get("note") or "Confirmed in chat.")),
-                                         _tool_request(req, call_id, user.id), db, user)
-                        track_item(slim(issue_json(db, get_issue(db, user, cid))))
+                    apply_fn = require_handler("apply_action")
+                    value = apply_fn(cid, Action(action="confirm", approved=True, note=args.get("note") or "Confirmed in chat.",
+                                                 media_ids=args.get("media_ids", [])),
+                                     _tool_request(req, call_id, user.id), db, user)
+                    track_item(slim(issue_json(db, get_issue(db, user, cid))))
                 elif name == "dispute_repair":
                     if user.role != "citizen":
                         raise HTTPException(403, "This action is unavailable for your account.")
@@ -816,15 +906,11 @@ def create_graph(db, user, conversation, tool_handlers=None):
                     issue = get_issue(db, user, cid)
                     if issue.status != "AdminVerified":
                         raise HTTPException(409, "This complaint is not awaiting verification.")
-                    if not (args.get("confirmed") is True and user_confirmed):
-                        value = {"status": "confirmation_required", "complaint_id": cid,
-                                 "message": "Ask the citizen to explicitly confirm reopening this complaint with their dispute reason."}
-                    else:
-                        apply_fn = require_handler("apply_action")
-                        value = apply_fn(cid, Action(action="dispute", approved=True, note=str(args["reason"]),
-                                                     media_ids=list(args.get("media_ids") or [])),
-                                         _tool_request(req, call_id, user.id), db, user)
-                        track_item(slim(issue_json(db, get_issue(db, user, cid))))
+                    apply_fn = require_handler("apply_action")
+                    value = apply_fn(cid, Action(action="dispute", approved=True, note=args["reason"],
+                                                 media_ids=args.get("media_ids", [])),
+                                     _tool_request(req, call_id, user.id), db, user)
+                    track_item(slim(issue_json(db, get_issue(db, user, cid))))
                 elif name == "request_community_verification":
                     if user.role != "citizen":
                         raise HTTPException(403, "This action is unavailable for your account.")
@@ -836,15 +922,10 @@ def create_graph(db, user, conversation, tool_handlers=None):
                     if user.role != "citizen":
                         raise HTTPException(403, "This action is unavailable for your account.")
                     inv_id = str(args["invitation_id"])
-                    if not (args.get("confirmed") is True and user_confirmed):
-                        value = {"status": "confirmation_required", "invitation_id": inv_id,
-                                 "message": "Ask the verifier to confirm their community verification observation before submitting."}
-                    else:
-                        verify_fn = require_handler("submit_verification")
-                        value = await verify_fn(inv_id, CommunityResponse(
-                            outcome=args["outcome"], feedback=str(args["feedback"]),
-                            media_ids=list(args["media_ids"]), approved=True,
-                        ), _tool_request(req, call_id, user.id), db, user)
+                    verify_fn = require_handler("submit_verification")
+                    value = await verify_fn(inv_id, CommunityResponse(
+                        outcome=args["outcome"], feedback=args["feedback"], media_ids=args["media_ids"], approved=True,
+                    ), _tool_request(req, call_id, user.id), db, user)
                 elif name == "publish_public_pin":
                     if user.role != "citizen":
                         raise HTTPException(403, "This action is unavailable for your account.")
@@ -870,23 +951,41 @@ def create_graph(db, user, conversation, tool_handlers=None):
                     raise ValueError("Invalid tool arguments")
             except HTTPException as exc:
                 value = {"error": exc.detail}
-            except (ValueError, TypeError, KeyError):
+            except (ValueError, TypeError, KeyError, AttributeError):
                 value = {"error": "The tool request was invalid."}
             output.append({"role": "tool", "tool_call_id": call_id,
                            "content": json.dumps(value, default=str)})
-        return {"messages": [*state["messages"], *output], "iterations": state["iterations"] + 1,
-                "tool_items": collected_items, "pending_repair": pending_repair}
+        return {"messages": [*state["messages"], *output],
+                "calls": remaining, "iterations": state["iterations"] + (not remaining),
+                "tool_items": collected_items, "pending_repair": pending_repair, "tool_approval": tool_approval}
+
+    def tool_node(name):
+        async def run(state):
+            return await execute(state, name)
+        return run
+
+    def next_tool(state):
+        if state.get("calls"):
+            call = state["calls"][0]
+            function = call.get("function") if isinstance(call, dict) else None
+            name = function.get("name") if isinstance(function, dict) else None
+            return name if isinstance(name, str) and name in TOOL_SCHEMAS else "invalid_tool"
+        return "planner"
 
     graph = StateGraph(State)
-    for func in (preprocess, classify, intake, context, planner, execute):
-        graph.add_node(func.__name__, func)
+    for step in (preprocess, classify, intake, context, planner):
+        graph.add_node(step.__name__, step)
     graph.add_edge(START, "preprocess")
     graph.add_edge("preprocess", "classify")
     graph.add_conditional_edges("classify", choose, {"intake": "intake", "context": "context"})
     graph.add_edge("intake", END)
     graph.add_edge("context", "planner")
-    graph.add_conditional_edges("planner", lambda state: "execute" if state.get("calls") else END)
-    graph.add_edge("execute", "planner")
+    tool_nodes = {name: name for name in (*TOOL_SCHEMAS, "invalid_tool")}
+    graph.add_conditional_edges("planner", lambda state: next_tool(state) if state.get("calls") else END,
+                                tool_nodes | {END: END})
+    for name in tool_nodes:
+        graph.add_node(name, tool_node(name))
+        graph.add_conditional_edges(name, next_tool, tool_nodes | {"planner": "planner"})
     return graph.compile()
 
 

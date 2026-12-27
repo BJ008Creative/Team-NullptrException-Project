@@ -204,7 +204,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
     m.submitted && m.items?.some(item => item.id === n.complaint_id) && /was submitted|was linked/.test(n.message)
   )).map(n => {
     const help = n.target === "verification" ? " Attach a current photo and reply “fixed” or “still broken”." :
-      n.message.includes("submitted resolution evidence") ? " Reply “fixed”, “still broken”, or “request community verification”." : "";
+      n.message.includes("submitted resolution evidence") ? " Reply “fixed”, “still broken”, or “request community verification”. You can attach a photo with your reply." : "";
     return {role: "assistant", at: n.at, action: n.target === "verification" && n.invitation ? {label: "Review invitation", verify: n.invitation} : n.target === "complaint" ? {label: "Open complaint", issue: n.complaint_id} : undefined, text: n.message + (n.message.includes(n.complaint_id) ? "" : " · " + n.complaint_id) + help};
   });
   const thread = [...messages, ...notices].sort((a,b) => Date.parse(a.at) - Date.parse(b.at));
@@ -232,6 +232,9 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
     setUploading(true);
     setFailed([]);
     const photos: Media[] = [];
+    // Keep a photo in the composer until the resident can explain what it shows.
+    // An active complaint draft can still accept a photo as a standalone reply.
+    const shareWithDraft = !!history.data?.pending && !admin && !invite && !issue && !text.trim() && !media.length;
     try {
       for (const file of selected) {
         setProgress("Uploading evidence");
@@ -246,7 +249,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
         else setMedia(current => [...current, item]);
         try {
           if (item.mime.startsWith("image/")) {
-            if (admin) continue;
+            if (!shareWithDraft) continue;
             setProgress("Analysing photo evidence");
             await send(`/media/${item.id}/observe`, {});
           } else if (speech) {
@@ -262,7 +265,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
       }
     } finally { setUploading(false); setProgress(""); }
     if (!photos.length) return;
-    if (admin || invite || text.trim() || media.length || photos.length !== selected.length || !history.data || history.error || recording || pendingAudio) {
+    if (!shareWithDraft || photos.length !== selected.length || history.error || recording || pendingAudio) {
       setMedia(current => [...current, ...photos]);
     } else await turn("", {}, {files: photos});
   }

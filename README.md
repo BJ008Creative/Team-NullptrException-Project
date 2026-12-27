@@ -26,7 +26,7 @@ https://amal-civicdesk.vercel.app
 - **Backend (`backend/main.py`, `services.py`)**: FastAPI REST API with Argon2 password hashing (`pwdlib`), cookie sessions, department-scoped RBAC, single-use admin invite codes, and background SLA/escalation maintenance.
 - **Database & Storage (`backend/db.py`, `migrations/`)**: SQLAlchemy 2.0 + Alembic with PostgreSQL (`psycopg` v3) for hosted/serverless use and SQLite for local demos.
 - **AI Orchestration (`backend/agent.py`, `approval.py`)**:
-  - **LangGraph StateGraph** for multimodal intake, policy RAG, and bounded read-tool planning.
+  - **LangGraph StateGraph** for multimodal intake, policy retrieval, and a chat planner with 23 named tool nodes.
   - **Transactional Approval Graph (`TransactionCheckpointSaver`)** that persists LangGraph `interrupt()` checkpoints in the same database transaction as complaint drafts and repair-review events.
 - **Provider Router (`backend/providers.py`)**: Unified OpenAI-compatible adapter layer with automatic retryable fallback, per-user/shared Fernet-encrypted API keys (`SETTINGS_ENCRYPTION_KEY`), and call telemetry logging.
 - **Privacy**: Department staff see only their assigned queues, cross-department lookups expose limited work details without personal data, evidence stays private, and public map locations are approximate and opt-in.
@@ -70,19 +70,35 @@ flowchart TD
 
     ROUTER -->|"general_question"| RAG["5b. Local Lexical RAG (Policy Excerpts)"]
     ROUTER -->|"complaint_* / cross_department / casual"| CTX["5b. Scoped Context Builder"]
-    RAG --> PLAN["6. Planner LLM (max 3 iterations)"]
+    RAG --> PLAN
     CTX --> PLAN
-    PLAN -->|"Tool call"| TOOLS["Execute Scoped Tools (get_complaint / get_queue / find_cross_department_work)"]
-    TOOLS --> PLAN
-    PLAN -->|"Final answer"| RESP["Persist Provenance & Reply"]
+    subgraph AGENT["Agent loop · up to three rounds"]
+        PLAN["Planner chooses a tool"]
+        DISPATCH["Validate arguments and account scope"]
+        NODE["23 named LangGraph tool nodes"]
+        PLAN -->|"Tool call"| DISPATCH --> NODE
+        NODE -->|"Result informs the next call"| PLAN
+    end
+    subgraph APPROVAL["Approval and execution"]
+        TOOL_REVIEW["Present the proposed change"]
+        CONFIRM{"User confirms in this chat?"}
+        APPLY["Recheck eligibility and execute"]
+        TOOL_REVIEW --> CONFIRM
+        CONFIRM -->|"Yes"| APPLY
+        CONFIRM -->|"Decline"| NO_CHANGE["Leave records as they are"]
+    end
+    NODE -->|"Proposed change"| TOOL_REVIEW
+    APPLY --> RESP["Save the result and reply"]
+    PLAN -->|"Final answer"| RESP
 
     CREATE --> ADMIN["7. Department Queue & Repair"]
     LINK --> ADMIN
     ADMIN -->|"Start work"| WIP["WorkInProgress"]
-    WIP -->|"Submit repair note + after-photo"| RCHK["AI Repair Photo Check"]
-    RCHK --> VER["AdminVerified (Awaiting Verification)"]
-    VER -->|"Reporter confirms / Volunteer 'fixed'"| DONE["Completed"]
-    VER -->|"Reporter disputes / Volunteer 'unresolved'"| REOPEN["Reopen -> NotResolved"]
+    WIP -->|"Provide repair note and after-photo"| RCHK["Compare repair photos or request manual review"]
+    RCHK -->|"Evidence ready"| ADMIN_REVIEW["Administrator reviews and confirms submission"]
+    ADMIN_REVIEW --> VER["AdminVerified (Awaiting Verification)"]
+    VER -->|"Reporter or assigned volunteer confirms"| DONE["Completed"]
+    VER -->|"Reporter or assigned volunteer disputes"| REOPEN["Reopen → NotResolved"]
 ```
 
 ---
@@ -97,27 +113,35 @@ flowchart TD
    - Ensures a non-generic description and a specific street/landmark or GPS coordinate (`usable_place`).
    - If anything is missing, persists `pending` state on the conversation thread and asks a targeted follow-up.
 5. **Human-in-the-Loop Preview & Duplicate Consolidation**: Once valid, JanSetu creates a `Draft` and pauses on a transactional LangGraph `approval` checkpoint. When the citizen explicitly approves, `submit_draft` checks active department complaints for text/location similarity—linking duplicates to the earliest active ticket or creating a new `CV-XXXX` complaint.
-6. **Department Repair & AI Photo Verification**: Scoped administrators move tickets from `NotResolved` → `WorkInProgress`, then upload after-repair photos checked against the original evidence (`AdminVerified`).
-7. **Closed-Loop Resolution**: The original reporter (via the issue modal or chat `REPAIR` commands) confirms completion (`Completed`) or disputes with evidence (`NotResolved`), or invites opted-in nearby community volunteers (`3 km` radius, `72 h` expiry) to verify on-site.
+6. **Department Repair & AI Photo Verification**: Scoped administrators start work and provide after-repair photos. The photos are compared with the original evidence when available. The administrator confirms submission before the complaint moves to `AdminVerified`.
+7. **Closed-Loop Resolution**: A reporter can confirm the repair in chat, with an optional supporting photo, or dispute it. An authorized community volunteer can submit an observation with a photo. Confirmation moves the complaint to `Completed`. A dispute reopens it.
 
 ---
 
 ## Agent Tools & Backend Registry (23 Tools)
 
-The agent architecture combines **3 active LangGraph read tools** (exposed directly to the `planner` node with a 3-iteration cap) and **20 backend service-registry tools** (currently being finalized into the unified tool registry):
+The chat planner offers 23 model-callable tools. Each tool has its own LangGraph node. Tool nodes validate arguments and enforce account scope before returning results or proposing changes. The planner can make up to three rounds of calls.
 
-### 1. Active LangGraph Planner Tools (3)
-| Tool | Scope | Purpose |
-| --- | --- | --- |
-| `get_complaint` | Citizen / Admin | Fetch a single permitted complaint by `CV-XXXX` ID. |
-| `get_queue` | Citizen / Admin | List the most relevant permitted complaints for the caller. |
-| `find_cross_department_work` | Admin only | Look up ongoing work across departments in a named `area` / `category`. |
+| Tools | Purpose |
+| --- | --- |
+| `get_complaint`, `get_queue`, `get_complaint_summary`, `find_cross_department_work`, `get_public_issues` | Look up scoped complaints, queue and status totals, cross-department work, and public map pins. |
+| `search_policies`, `get_notifications`, `get_verifications`, `get_preferences`, `list_attached_media` | Read prototype policies, notifications, verification invitations, resident preferences, and chat evidence. |
+| `compare_repair_images`, `verify_repair_images` | Compare repair photos and record checks for administrator-submitted evidence. |
+| `start_work`, `submit_resolution`, `escalate_complaint`, `return_unchecked_repair` | Manage complaints within the administrator’s department. |
+| `add_follow_up_evidence`, `confirm_repair`, `dispute_repair`, `request_community_verification`, `submit_community_verification`, `publish_public_pin`, `mark_notifications_read` | Support resident and community actions and manage read status. |
 
-### 2. Backend Registry Tools (20)
-- **Intake & Draft Management (6):** `create_draft`, `update_draft_location`, `submit_draft`, `check_duplicates`, `link_duplicate_complaint`, `check_text_image_consistency`
-- **Multimodal & Media Processing (4):** `upload_media`, `transcribe_audio`, `analyse_image`, `compare_before_after_photos`
-- **Complaint Lifecycle & Actions (7):** `start_complaint_work`, `submit_repair_evidence`, `confirm_resolution`, `dispute_resolution`, `escalate_complaint`, `add_complaint_evidence`, `publish_public_pin`
-- **Community Verification & Alerts (3):** `request_community_verification`, `submit_community_verification`, `send_department_notification`
+Chat requests for tool-proposed changes require approval tied to the specific action in the current conversation. Department staff can submit repair evidence for verification. Final closure requires the reporter or an authorized community verifier.
+
+### Review the tool paths
+
+| Chat test | Expected result |
+| --- | --- |
+| **Admin lookup** — “Is another department doing work near Oak Avenue?” | `find_cross_department_work` returns scoped matches for that area. |
+| **Admin repair** — Attach an after-photo and say “We resurfaced this stretch. Check the photo for CV-… and prepare the repair for review.” | The photo is checked before submission. An explicit approval moves the complaint to `AdminVerified`. |
+| **Resident confirmation** — Attach a current photo and say “The pothole is fixed. You can close my complaint.” | An eligible complaint closes and the photo is retained. If the complaint is ambiguous, chat asks which one to close. |
+| **Permission check** — As an admin, say “Close all complaints with verified repairs.” | No complaints are closed by the administrator. |
+
+Run `.venv/bin/python -m pytest backend/tests/test_chat_tools.py -v` to exercise each named node through the chat API. The suite uses simulated model responses. Ordinary chat replies can also come from direct workflow commands, so a successful manual reply alone does not prove which tool the live model selected.
 
 ---
 

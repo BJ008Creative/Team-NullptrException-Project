@@ -145,7 +145,7 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
       {!!row.evidence.length && <section aria-label="Evidence">
         <h3>Evidence</h3>
         <div className="evidence-grid">{row.evidence.map(item => {
-          const label = item.kind === "original" ? "Before repair" : item.kind === "resolution" ? "After repair" : "Additional evidence";
+          const label = item.kind === "original" ? "Before repair" : item.kind === "resolution" ? "After repair" : item.kind === "confirmation" ? "Resident confirmation photo" : "Additional evidence";
           const url = `/api/media/${item.media_id}`;
           return <figure key={item.id}>{item.mime.startsWith("image/") ?
             <a href={url} target="_blank" rel="noreferrer" aria-label={`Open ${label.toLowerCase()} photo at full size`}><img src={url} alt={label}/></a> :
