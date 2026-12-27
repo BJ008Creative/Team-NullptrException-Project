@@ -82,7 +82,11 @@ svg { flex-shrink:0; }
   text-transform:uppercase;
   text-shadow:none;
 }
-.login-welcome .login-start:hover { background:white; }
+.login-welcome .login-start.button:is(:hover,:focus-visible) { background:var(--forest); color:white; }
+.login-welcome .untyped { color:transparent; text-shadow:none; box-shadow:-2px 0 white; }
+@media(prefers-reduced-motion:reduce) {
+  .login-welcome .untyped { color:inherit; text-shadow:inherit; box-shadow:none; }
+}
 .login-create { color:white; text-decoration:underline; text-underline-offset:3px; }
 .login-side { min-width:0; display:grid; place-items:center; padding:32px 20px; }
 .login-form { width:min(100%,480px); padding:clamp(18px,4vw,32px); background:#fcfff6; color:var(--ink); border-radius:16px; }
@@ -91,9 +95,9 @@ svg { flex-shrink:0; }
 .mobile-brand { display:none; }
 .demo-badge,.sidebar-demo { display:inline-flex; align-items:center; gap:7px; color:var(--accent); font-size:.73rem; font-weight:700; }
 .demo-badge i,.sidebar-demo i { display:inline-block; height:7px; width:7px; border-radius:50%; background:#80f4c7; }
-.role-switch { background:#ebf9f4; border-radius:10px; padding:4px; display:grid; grid-template-columns:1fr 1fr; gap:4px; margin-bottom:23px; }
-.role-switch button { display:flex; gap:7px; align-items:center; justify-content:center; min-height:39px; color:#54796b; border-radius:8px; font-size:.84rem; font-weight:650; }
-.role-switch button.active { background:white; color:#128e5f; box-shadow:0 1px 4px #1c3b2f13; }
+.role-switch { background:white; border:1px solid var(--forest); border-radius:12px; padding:3px; display:grid; grid-template-columns:1fr 1.35fr; gap:4px; margin-bottom:23px; }
+.role-switch button { display:flex; gap:7px; align-items:center; justify-content:center; min-height:44px; background:white; color:var(--forest); padding:4px; border-radius:8px; font-size:.84rem; font-weight:650; }
+.role-switch button.active { background:var(--forest); color:white; }
 .form { display:grid; gap:15px; }
 .form label,.filters label { display:grid; gap:6px; color:#3c6354; font-size:.82rem; font-weight:650; }
 .form input:not([type=checkbox]),.form textarea,.form select,.filters select,.composer select {
@@ -140,7 +144,7 @@ svg { flex-shrink:0; }
 .breadcrumb-divider { color:#a8c5ba; }
 .bell { width:35px; height:35px; display:grid; place-items:center; border:1px solid var(--border); border-radius:9px; position:relative; }
 .bell i { position:absolute; width:7px; height:7px; background:var(--accent); border-radius:50%; top:5px; right:5px; }
-.brand-compact,.mobile-nav,.mobile-logout { display:none; }
+.brand-compact { display:none; }
 .content { padding:29px 30px 42px; max-width:1530px; margin:auto; }
 .page-heading { display:flex; justify-content:space-between; align-items:center; gap:16px; margin-bottom:22px; }
 .page-heading p { color:var(--muted); font-size:.9rem; line-height:1.55; margin-top:7px; }
@@ -335,15 +339,11 @@ svg { flex-shrink:0; }
   .sidebar,.breadcrumb { display:none; }
   .topbar { height:54px; padding:0 15px; }
   .brand-compact { display:flex; align-items:center; gap:7px; color:#175d42; font-weight:760; }
-  .mobile-logout { display:grid; place-items:center; padding:5px; color:var(--muted); }
+  .role-switch button { gap:4px; font-size:clamp(.72rem,3.4vw,.84rem); }
   .top-actions { gap:8px; }
   .top-avatar { width:29px; height:29px; }
   .bell { width:32px; height:32px; }
-  .mobile-nav { display:flex; justify-content:space-around; position:fixed; inset:auto 0 0; z-index:4; background:white;
-    padding:6px 3px max(6px,env(safe-area-inset-bottom)); border-top:1px solid var(--border); }
-  .mobile-nav a { display:flex; flex:1; flex-direction:column; gap:3px; align-items:center; color:var(--muted); padding:3px 0; font-size:.62rem; }
-  .mobile-nav a.active { color:var(--accent); font-weight:740; }
-  .content { padding:17px 12px 77px; }
+  .content { padding:17px 12px 16px; }
   .page-heading { align-items:flex-start; gap:10px; margin-bottom:15px; }
   .page-heading > .button { font-size:.72rem; min-height:34px; padding:6px 8px; }
   .page-heading p { font-size:.79rem; margin-top:4px; }

@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -37,6 +37,27 @@ const adminNav = [
   {path: "chat", text: "Department assistant", icon: MessageSquareText}, {path: "verification", text: "Verification", icon: ShieldCheck},
   {path: "analytics", text: "Analytics", icon: ChartNoAxesColumnIncreasing},
 ];
+
+function WelcomeTitle() {
+  const title = "JanSetu is here to let your voice be heard.";
+  const [count, setCount] = useState(0);
+  useEffect(() => {
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)");
+    let index = 0;
+    const timer = window.setInterval(() => {
+      setCount(++index);
+      if (index >= title.length) clearInterval(timer);
+    }, 58);
+    function finish() {
+      if (reduced.matches) { clearInterval(timer); setCount(title.length); }
+    }
+    finish();
+    reduced.addEventListener("change", finish);
+    return () => { clearInterval(timer); reduced.removeEventListener("change", finish); };
+  }, []);
+  return <h1 aria-label={title}><span aria-hidden="true">{title.slice(0, count)}
+    {count < title.length && <span className="untyped">{title.slice(count)}</span>}</span></h1>;
+}
 
 function Login() {
   const client = useQueryClient();
@@ -85,7 +106,7 @@ function Login() {
     </header>
     <div className="login-waves" aria-hidden="true"/>
     {!authView ? <section className="login-welcome">
-      <h1>JanSetu is here to let your voice be heard.</h1>
+      <WelcomeTitle/>
       <p>Make your first query today</p>
       <Button asChild className="login-start"><Link to="?view=signin">Sign in</Link></Button>
       <Link className="login-create" to="?view=register">Create a citizen account</Link>
@@ -142,15 +163,22 @@ function Shell({user}: {user: Account}) {
   const active = urlThread || selected || threads.data?.[0]?.id || "main";
   useEffect(() => {
     if (urlThread) setSelected(urlThread);
-    setMobileChats(false);
+    drawer.current?.close();
   }, [location.pathname, urlThread]);
   const [recentOpen, setRecentOpen] = useState(true);
-  const [mobileChats, setMobileChats] = useState(false);
+  const drawer = useRef<HTMLDialogElement>(null);
+  const [mobile, setMobile] = useState(() => matchMedia("(max-width:680px)").matches);
+  useEffect(() => {
+    const query = matchMedia("(max-width:680px)");
+    const update = () => setMobile(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
   const [creating, setCreating] = useState(false);
   const [chatError, setChatError] = useState("");
   function openChat(id: string) {
     setSelected(id);
-    setMobileChats(false);
+    drawer.current?.close();
     setChatError("");
     navigate(prefix + "/chat?thread=" + encodeURIComponent(id));
   }
@@ -184,7 +212,7 @@ function Shell({user}: {user: Account}) {
     </button>
     <button type="button" title="Chat history" aria-label="Chat history" aria-expanded={recentOpen}
       onClick={() => {
-        if (collapsed && !mobileChats) {setCollapsed(false); setRecentOpen(true);}
+        if (collapsed && !mobile) {setCollapsed(false); setRecentOpen(true);}
         else setRecentOpen(!recentOpen);
       }}>
       <History/><span>Chat history</span><ChevronDown className="history-chevron"/>
@@ -197,14 +225,14 @@ function Shell({user}: {user: Account}) {
         onClick={() => openChat(row.id)}>{row.title}</button>)}
     </div>}
   </div>;
-  const toggle = <button className="sidebar-toggle" aria-controls="sidebar" aria-expanded={!collapsed}
-    aria-label={collapsed ? "Show sidebar" : "Hide sidebar"} onClick={() => setCollapsed(!collapsed)}>
-    <Menu size={24} strokeWidth={1}/>
-  </button>;
-  return <div className={`shell ${admin ? "department" : "resident"} ${collapsed ? "collapsed" : ""}`}>
+  const sidebar = (
     <aside className="sidebar" id="sidebar">
       <Link className="amal-brand" to={home(user.role)}><img className="jansetu-mark" src="/jansetu-logo.png" alt=""/>JanSetu</Link>
-      {toggle}
+      <button className="sidebar-toggle" aria-controls="sidebar" aria-expanded={mobile || !collapsed}
+        aria-label={mobile || !collapsed ? "Hide sidebar" : "Show sidebar"}
+        onClick={() => mobile ? drawer.current?.close() : setCollapsed(!collapsed)}>
+        <Menu size={24} strokeWidth={1.5}/>
+      </button>
       <nav aria-label="Workspace navigation">{nav.map(({path, text, icon: Icon}) =>
         <NavLink className={({isActive}) => isActive ? "active" : ""} title={text} aria-label={text} to={`${prefix}/${path}`} key={path}><Icon size={19}/><span>{text}</span></NavLink>)}
         {chatMenu}
@@ -214,16 +242,20 @@ function Shell({user}: {user: Account}) {
         <button aria-label="Sign out" title="Sign out" onClick={logout}><LogOut size={21}/></button>
       </div>
     </aside>
+  );
+  return <div className={`shell ${admin ? "department" : "resident"} ${!mobile && collapsed ? "collapsed" : ""}`}>
+    {mobile ? <dialog className="mobile-drawer" ref={drawer} aria-label="Workspace menu"
+      onClick={event => {
+        if (event.target === event.currentTarget || (event.target as Element).closest("a")) drawer.current?.close();
+      }}>{sidebar}</dialog> : sidebar}
     <div className="main-area">
       <header className="topbar">
+        {mobile && <button className="drawer-open" aria-label="Show sidebar" aria-haspopup="dialog"
+          onClick={() => drawer.current?.showModal()}><Menu size={24}/></button>}
         <Link className="amal-brand mobile-brand" to={home(user.role)}><img className="jansetu-mark" src="/jansetu-logo.png" alt=""/>JanSetu</Link>
-        <button type="button" className="mobile-chats-toggle" aria-label="Chats" aria-expanded={mobileChats}
-          onClick={() => setMobileChats(!mobileChats)}><History size={22}/></button>
-        {mobileChats && <div className="mobile-chats" onKeyDown={e => {if (e.key === "Escape") setMobileChats(false);}}>{chatMenu}</div>}
         <Link className="bell" aria-label={notifications.data ? `Notifications, ${unread} unread` : "Notifications"} aria-current={location.pathname.endsWith("/notifications") ? "page" : undefined} to={`${prefix}/notifications`}>
           <BellRing size={31} fill="white"/>{unread > 0 && <b>{unread}</b>}
         </Link>
-        <button className="mobile-logout" onClick={logout} aria-label="Sign out"><LogOut size={18}/></button>
       </header>
       <main className={`content ${location.pathname.endsWith("/chat") ? "chat-content" : ""}`}>
         <Fault message={logoutError}/><Fault message={chatError} onDismiss={() => setChatError("")}/>
@@ -243,9 +275,6 @@ function Shell({user}: {user: Account}) {
         </Routes>
       </main>
     </div>
-    <nav className="mobile-nav" aria-label="Mobile navigation">{nav.map(({path, text, icon: Icon}) =>
-      <NavLink className={({isActive}) => isActive || (!admin && path === "complaints" && ["/citizen/map", "/citizen/verification"].includes(location.pathname)) ? "active" : ""} key={path} to={`${prefix}/${path}`}><Icon size={19}/><span>{path === "chat" ? "Chat" : path === "complaints" ? "Complaints" : path === "map" ? "Map" : text}</span></NavLink>)}
-    </nav>
   </div>;
 }
 
