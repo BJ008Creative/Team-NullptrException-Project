@@ -18,7 +18,7 @@ from sqlalchemy import select, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session as OrmSession
 
-from . import agent, approval, providers
+from . import admin_chat, agent, approval, providers
 from .db import (
     DEMO, ROOT, SERVERLESS, AdminInviteUse, Membership, MediaPayload, Audit, Complaint, Content, Conversation, ChatThread, Draft, Evidence, LoginSession, Media,
     Notification, Operation, Preference, Report, ProviderSetting, Session, User, Verification, now,
@@ -265,7 +265,13 @@ def complaint_summary(db: Db, user: Account):
 
 @app.get("/api/complaints/{key}")
 def view_issue(key: str, db: Db, user: Account):
-    return details(db, user, get_issue(db, user, key))
+    issue = get_issue(db, user, key)
+    result = details(db, user, issue)
+    if user.role == "admin":
+        event = unchecked_repair(db, issue)
+        if event:
+            result["unchecked_repair"] = event.id
+    return result
 
 
 @app.put("/api/complaints/{key}/public-pin")
@@ -521,7 +527,7 @@ def history(db: Db, user: Account, thread: str = "main"):
 SUBMIT = re.compile(
     r"(?:(?:yes[, ]+|please |go ahead and )*(?:submit|send|file|approve|confirm)(?: and submit)?"
     r"(?: (?:it|this|that|(?:my |the |this )?(?:complaint|report|request)))?(?: now| please| kar do| karo)?"
-    r"|yes|हाँ|हां|जमा कर दो|सबमिट करो|জমা দিন)[.! ]*", re.I)
+    r"|(?:yes|yeah|yep|sure|ok(?:ay)?)(?:,? (?:please|go ahead))?|go ahead|approved|हाँ|हां|जमा कर दो|सबमिट करो|জমা দিন)[.! ]*", re.I)
 REPAIR = re.compile(
     r"(?:please )?(?:(?P<first>CV-[A-F0-9]{4,8})[,: ]+)?"
     r"(?P<action>confirm(?: the)? repair|confirm|(?:(?:it|this|the issue|the problem|the repair|the road|the pothole) (?:is |has been |was )|it's )?(?:fixed|resolved|not fixed|still broken|still not fixed|unresolved|not resolved|still unresolved)|dispute|request community verification|ask the community)"
@@ -579,7 +585,12 @@ async def chat(payload: Chat, request: Request, db: Db, user: Account):
     citizen = user.role == "citizen"
     if citizen and not SUBMIT.fullmatch(text) and (match := REPAIR.fullmatch(text)):
         return await repair_in_chat(db, user, payload, request, match)
-    if citizen and SUBMIT.fullmatch(text) and not (payload.place or payload.media_ids):
+    result = None
+    if user.role == "admin" and not payload.restart:
+        result = await admin_chat.handle(db, user, convo, payload, request, check_repair_photo, apply_action, SUBMIT)
+    if result is not None:
+        pass
+    elif citizen and SUBMIT.fullmatch(text) and not (payload.place or payload.media_ids):
         waiting = (convo.pending or {}).get("waiting")
         last = convo.messages[-1] if convo.messages and not payload.restart else {}
         preview = last.get("preview")
@@ -603,7 +614,7 @@ async def chat(payload: Chat, request: Request, db: Db, user: Account):
                 break
             if row.get("restart"):
                 break
-    elif payload.restart and not payload.text.strip() and not payload.media_ids:
+    elif payload.restart and not payload.text.strip() and not payload.media_ids and not payload.place:
         convo.pending = None
         result = {"text": "Tell me about the new issue whenever you’re ready."}
     else:
@@ -675,6 +686,12 @@ def existing_operation(db, user, request, payload):
 
 @app.post("/api/complaints/{key}/actions")
 def act(key: str, payload: Action, request: Request, db: Db, user: Account):
+    result = apply_action(key, payload, request, db, user)
+    db.commit()
+    return result
+
+
+def apply_action(key, payload, request, db, user):
     op, digest, previous = existing_operation(db, user, request, payload)
     if previous:
         return previous.result
@@ -692,6 +709,15 @@ def act(key: str, payload: Action, request: Request, db: Db, user: Account):
                 bad("This complaint is already awaiting verification or completed.", 409)
             if not note or not any(m.mime.startswith("image/") for m in media):
                 bad("Add a resolution summary and after-photo.", 422)
+            before, _ = comparison_media(db, issue)
+            for image in media:
+                if not image.mime.startswith("image/"):
+                    bad("Choose only photos for repair evidence.", 422)
+                if before:
+                    digest = repair_digest(issue, before, image)
+                    check = db.get(Operation, (user.id, "vlm:" + digest[:32]))
+                    if not check or check.fingerprint != digest or not check.result.get("passed"):
+                        bad("Check each after-photo against the original before submitting.", 409)
             issue.resolution = note
             evidence = attach(db, issue, media, "resolution")
             transition(db, user, issue, "AdminVerified", "The department submitted resolution evidence.", evidence)
@@ -739,7 +765,87 @@ def act(key: str, payload: Action, request: Request, db: Db, user: Account):
         }[action], "items": [agent.slim(issue_json(db, issue))]}
         agent.persist_response(db, user, conversation(db, user, True, request.query_params.get("thread", "main")), payload.note if request.url.path == "/api/chat" else action.capitalize(), reply)
     db.add(Operation(user_id=user.id, id=op, fingerprint=digest, result=result))
+    return result
+
+
+def repair_digest(issue, before, after):
+    return hashlib.sha256(f"repair:{issue.id}:{before.id}:{after.id}".encode()).hexdigest()
+
+
+def unchecked_repair(db, issue):
+    if issue.status != "AdminVerified":
+        return None
+    event = resolution_event(db, issue)
+    if not event or event.previous not in {"NotResolved", "WorkInProgress"}:
+        return None
+    before, after = comparison_media(db, issue)
+    if not before or not after or not event.actor_id:
+        return None
+    for ref in event.evidence_ids:
+        evidence = db.get(Evidence, ref)
+        if not evidence or evidence.kind != "resolution":
+            continue
+        photo = db.get(Media, evidence.media_id)
+        if not photo.mime.startswith("image/"):
+            continue
+        digest = repair_digest(issue, before, photo)
+        saved = db.get(Operation, (event.actor_id, "vlm:" + digest[:32]))
+        if not saved or saved.fingerprint != digest or not saved.result.get("passed"):
+            return event
+    return None
+
+
+@app.post("/api/complaints/{key}/return-repair/{event_id}")
+def return_repair(key: str, event_id: int, db: Db, user: Account):
+    require(user, "admin")
+    issue = get_issue(db, user, key, True)
+    event = unchecked_repair(db, issue)
+    if not event or event.id != event_id:
+        bad("This repair is no longer eligible for return. Refresh the complaint.", 409)
+    approval.resume(db, "resolution", str(event.id), "dispute")
+    audit(db, user, "unchecked_repair_returned", issue.id, event_id=event.id,
+          summary=issue.resolution, evidence=event.evidence_ids)
+    issue.resolution = None
+    transition(db, user, issue, event.previous,
+               "The department reopened this complaint because the repair photos did not have a verified match.")
     db.commit()
+    return {"status": issue.status}
+
+
+@app.post("/api/complaints/{key}/repair-check/{media_id}")
+async def repair_check(key: str, media_id: str, db: Db, user: Account):
+    result = await check_repair_photo(key, media_id, db, user)
+    db.commit()
+    return result
+
+
+async def check_repair_photo(key, media_id, db, user):
+    require(user, "admin")
+    issue = get_issue(db, user, key)
+    if issue.status not in {"NotResolved", "WorkInProgress"}:
+        bad("This complaint is no longer open for repair.", 409)
+    after, = media_for(db, user, [media_id], "image/")
+    before, _ = comparison_media(db, issue)
+    if not before:
+        return {"manual": True, "passed": False, "message": "No original photo is available. Review the repair photo yourself."}
+    digest = repair_digest(issue, before, after)
+    receipt = "vlm:" + digest[:32]
+    saved = db.get(Operation, (user.id, receipt))
+    if saved:
+        return saved.result
+    if media_bytes(before) == media_bytes(after):
+        return {"passed": False, "message": "This is the original photo. Choose a new photo of the completed repair."}
+    assessment = await providers.compare(before, after)
+    passed = assessment["comparison"] == "resolved" and assessment["confidence"] >= 0.75
+    reason = next(iter(assessment["observations"] or assessment["limitations"]), "")
+    result = {"passed": passed, "message": reason, "comparison": assessment["comparison"]}
+    if passed:
+        try:
+            with db.begin_nested():
+                db.add(Operation(user_id=user.id, id=receipt, fingerprint=digest, result=result))
+        except IntegrityError:
+            if not db.get(Operation, (user.id, receipt)):
+                raise
     return result
 
 
@@ -878,6 +984,27 @@ def read_notifications(db: Db, user: Account):
     return {"ok": True}
 
 
+@app.get("/api/me/chat-models")
+def chat_models(db: Db, user: Account):
+    pref = db.get(ProviderSetting, providers.personal_id(user.id, "chat"))
+    return {"options": providers.chat_options(db, user.id), "models": pref.data["models"] if pref else []}
+
+
+@app.put("/api/me/chat-models")
+def save_chat_models(models: list[str], db: Db, user: Account):
+    allowed = {f"{provider}:{model}" for provider, names in providers.chat_options(db, user.id).items()
+               for model in names}
+    if len(models) > 2 or len(set(models)) != len(models) or not set(models) <= allowed:
+        bad("Choose different chat models with available keys.", 422)
+    pref = providers.personal_id(user.id, "chat")
+    if models:
+        db.merge(ProviderSetting(id=pref, data={"models": models}))
+    elif row := db.get(ProviderSetting, pref):
+        db.delete(row)
+    db.commit()
+    return chat_models(db, user)
+
+
 @app.get("/api/me/keys")
 def personal_keys(db: Db, user: Account):
     return {name: bool(db.get(ProviderSetting, providers.personal_id(user.id, name)))
@@ -900,6 +1027,9 @@ def update_personal_keys(payload: dict[str, Credential | None], request: Request
             row = db.get(ProviderSetting, key_id)
             if row:
                 db.delete(row)
+                pref = db.get(ProviderSetting, providers.personal_id(user.id, "chat"))
+                if pref and any(m.startswith(name + ":") for m in pref.data["models"]):
+                    db.delete(pref)
         else:
             encrypted = providers.cipher().encrypt(credential.key.encode()).decode()
             db.merge(ProviderSetting(id=key_id, secret=encrypted))

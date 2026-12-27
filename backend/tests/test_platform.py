@@ -108,12 +108,59 @@ def test_approval_duplicate_priority_and_notification(client, login):
     assert any(row["id"] == issue and "location" not in row for row in client.get("/api/public").json())
 
 
-def test_human_resolution_and_dispute(client, login):
+def test_return_unchecked_repair(client, login):
+    from backend.db import Complaint
+    login("citizen")
+    key = report(client, {"label": "Mock Street"}, with_image=True)
+    login("roads")
+    image = photo(client)
+    with Session.begin() as db:
+        issue = db.get(Complaint, key)
+        admin = db.get(User, db.get(Media, image).owner_id)
+        issue.resolution = "Legacy summary"
+        refs = services.attach(db, issue, [db.get(Media, image)], "resolution")
+        services.transition(db, admin, issue, "AdminVerified", "Legacy submission", refs)
+    url = f"/api/complaints/{key}"
+    event = client.get(url).json()["unchecked_repair"]
+    path = f"{url}/return-repair/{event}"
+    login("citizen")
+    assert client.post(path).status_code == 403
+    login("roads")
+    assert client.post(path).json()["status"] == "NotResolved"
+    assert client.post(path).status_code == 409
+    detail = client.get(url).json()
+    assert not detail["resolution"] and len(detail["evidence"]) == 2
+
+
+def test_human_resolution_and_dispute(client, login, monkeypatch):
     login("citizen")
     key = report(client, {"label": "Synthetic Willow Intersection", "lat": None, "lng": None}, with_image=True)
     login("roads")
     assert act(client, key, "resolve", "Resurfaced the street").status_code == 422
-    assert act(client, key, "resolve", "Resurfaced and patched the street", [photo(client)]).json()["status"] == "AdminVerified"
+    url = f"/api/complaints/{key}"
+    duplicate = photo(client)
+    assert not client.post(f"{url}/repair-check/{duplicate}").json()["passed"]
+    def repaired():
+        return client.post("/api/media", files={"file": ("fixed.png", fixture_image(True), "image/png")}).json()["id"]
+
+    image = repaired()
+    assert act(client, key, "resolve", "Patched", [image]).status_code == 409
+    verdict = "inconclusive"
+    async def compare(before, after):
+        return dict(comparison=verdict, confidence=.9, observations=["Checked"], limitations=[])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(providers, "compare", compare)
+        assert not client.post(f"{url}/repair-check/{image}").json()["passed"]
+        assert act(client, key, "resolve", "Patched", [image]).status_code == 409
+        verdict = "resolved"
+        assert client.post(f"{url}/repair-check/{image}").json()["passed"]
+        again = repaired()
+        assert act(client, key, "resolve", "Patched", [again]).status_code == 409
+        assert client.post(f"{url}/repair-check/{again}").json()["passed"]
+        assert client.get(url).json()["status"] == "NotResolved"
+    assert act(client, key, "resolve", "Resurfaced and patched the street", [image]).json()["status"] == "AdminVerified"
+    assert "unchecked_repair" not in client.get(url).json()
     assert act(client, key, "confirm").status_code == 403
     login("citizen")
     data = client.get(f"/api/complaints/{key}").json()
@@ -123,7 +170,7 @@ def test_human_resolution_and_dispute(client, login):
     assert act(client, key, "dispute").status_code == 422
     assert act(client, key, "dispute", "The other lane remains damaged.").json()["status"] == "NotResolved"
     login("roads")
-    assert act(client, key, "resolve", "Patched the second lane", [photo(client)]).status_code == 200
+    assert act(client, key, "resolve", "Patched the second lane", [again]).status_code == 200
     login("citizen")
     assert act(client, key, "confirm").json()["status"] == "Completed"
     statuses = [event["status"] for event in client.get(f"/api/complaints/{key}").json()["timeline"]]
@@ -187,6 +234,34 @@ def test_missing_location_and_cross_department(client, login):
     assert "reporter" not in str(answer["items"]).lower()
 
 
+def test_admin_work_area_follow_up_uses_configured_planner(client, login, monkeypatch):
+    login("roads")
+
+    async def model(cap, **kwargs):
+        if cap == "jev":
+            return providers.Result(providers.Decision(intent="cross_department_query", category="unknown", urgency="normal").model_dump(), "test", "test")
+        assert cap == "planner"
+        messages = kwargs["messages"]
+        if messages[-1]["role"] == "tool":
+            assert "Water & Drainage" in messages[-1]["content"]
+            return providers.Result({"content": "Water & Drainage is working on Oak Avenue."}, "test", "test")
+        if messages[-1]["content"] == "Oak Avenue":
+            assert kwargs["tools"][0]["function"]["name"] == "find_cross_department_work"
+            return providers.Result({"tool_calls": [{"id": "lookup", "type": "function", "function": {
+                "name": "find_cross_department_work", "arguments": '{"area":"Oak Avenue"}'}}]}, "test", "test")
+        return providers.Result({"content": "Which street or area should I check?"}, "test", "test")
+
+    monkeypatch.setattr(providers, "run", model)
+    assert chat(client, text="Check whether other departments have ongoing work.")["needs"] == "work_area"
+    assert chat(client, text="Oak Avenue")["text"] == "Water & Drainage is working on Oak Avenue."
+
+
+def test_admin_work_area_follow_up_without_keys(client, login):
+    login("roads")
+    assert chat(client, text="Check whether other departments have ongoing work.")["needs"] == "work_area"
+    assert any(item["department"] == "Water & Drainage" for item in chat(client, text="Oak Avenue")["items"])
+
+
 def test_contradictory_lighting_report_requires_clarification(client, login):
     login("citizen")
     response = chat(client, text="The streetlight is working, but it has not turned on for several days.", restart=True)
@@ -197,6 +272,7 @@ def test_contradictory_lighting_report_requires_clarification(client, login):
 
 def test_abandoned_draft_media_is_cleaned_but_submitted_media_is_retained(client, login, monkeypatch):
     from datetime import timedelta
+    from backend.db import MediaPayload
 
     monkeypatch.setenv("DRAFT_MEDIA_RETENTION_HOURS", "1")
     login("citizen")
@@ -211,6 +287,7 @@ def test_abandoned_draft_media_is_cleaned_but_submitted_media_is_retained(client
         services.maintenance(db)
     with Session() as db:
         assert db.get(Media, abandoned_media) is None
+        assert db.get(MediaPayload, abandoned_media) is None
 
     active_media = photo(client, "active.png")
     with Session.begin() as db:
@@ -371,7 +448,27 @@ def test_personal_keys_are_scoped_and_used(monkeypatch):
         monkeypatch.setattr(providers, "invoke", fake_invoke)
         chat(client, text="How can I report an issue?")
         assert ("groq", key) in calls
+        route = "/api/me/chat-models"
+        models = ["groq:openai/gpt-oss-20b", "groq:openai/gpt-oss-120b"]
+        assert client.put(route, json=models).json()["models"] == models
+        assert client.put(route, json=["groq:whisper-1"]).status_code == 422
+        tried = []
+        async def fallback(cap, provider, model, secret, *args, **kwargs):
+            tried.append(model)
+            if model == "openai/gpt-oss-20b":
+                raise providers.ProviderError("http_429", True)
+            return {"content": "Help is here."}, None
+        monkeypatch.setattr(providers, "invoke", fallback)
+        with Session() as db:
+            owner = db.scalar(select(User.id).where(User.email == "citizen@civicdesk.test"))
+        token = providers.account_id.set(owner)
+        try:
+            asyncio.run(providers.run("conversation", messages=[]))
+        finally:
+            providers.account_id.reset(token)
+        assert tried == [m.split(":")[1] for m in models]
         switch("neighbor")
+        assert client.get(route).json()["models"] == []
         assert not any(client.get(path).json().values())
         switch("citizen")
         assert not any(client.put(path, json={"groq": None, "openai": None}).json().values())
@@ -531,6 +628,44 @@ def test_public_pin_can_be_set_at_approval_or_after_filing(client, login):
     assert {first_id, second_id} <= markers.keys()
     assert markers[first_id]["lat"] == 12.97
 
+
+def test_location_or_photo_can_arrive_before_description(client, login):
+    login("citizen")
+    location = {"label": "Cubbon Park", "lat": 12.976, "lng": 77.592}
+    waiting = chat(client, place=location, restart=True)
+    assert waiting["needs"] == "description"
+    ready = chat(client, text="A large pothole is blocking the lane")
+    assert ready["preview"]["location"] == "Cubbon Park"
+    assert ready["preview"]["has_coordinates"]
+
+    waiting = chat(client, media_ids=[photo(client)], restart=True)
+    assert waiting["needs"] == "description"
+    ready = chat(client, text="There is a pothole", place=location)
+    assert ready["preview"]["evidence_count"] == 1
+
+
+def test_configured_provider_failure_prompts_retry(client, login, monkeypatch):
+    login("citizen")
+
+    async def unavailable(*args, **kwargs):
+        raise providers.ProviderError("http_429", True)
+
+    monkeypatch.setattr(providers, "run", unavailable)
+    response = client.post("/api/chat", json={"text": "A pothole is blocking the lane"})
+    assert response.status_code == 503
+    assert "retry" in response.json()["detail"]
+
+
+@pytest.mark.parametrize("reply", ["yes", "Yes, submit it!", "approve", "Yes, please", "go ahead"])
+def test_conversational_approval(client, login, reply):
+    login("citizen")
+    draft = chat(client, restart=True, text="Pothole at Mock Street")
+    assert "Shall I submit it for you?" in draft["text"]
+    receipt = chat(client, text=reply)
+    assert receipt["submitted"] == draft["preview"]["id"]
+    assert receipt["items"][0]["id"] in receipt["text"]
+
+
 def test_chat_repair_and_voice_guard(client, login):
     from backend.main import validate_speech
     from fastapi import HTTPException
@@ -639,3 +774,33 @@ def test_groq_wrapped_decision(monkeypatch):
     result, _ = asyncio.run(providers.invoke("jev", "groq", providers.GROQ_TEXT, "fake", "https://example.test",
                             providers.default_route("jev"), messages=[], structured=True))
     assert result["category"] == "roads"
+
+def test_department_chat_workflow(client, login, monkeypatch):
+    login("citizen")
+    key = report(client, {"label":"Greenview Unique Lane"}, with_image=True)
+    login("roads")
+    path = "/api/complaints/" + key
+    thread = "/api/chat?thread=" + client.post("/api/chat/threads").json()["id"]
+    def turn(text, photos=(), **kw):
+        response = client.post(thread, json={"text": text, "media_ids": list(photos), **kw})
+        assert response.is_success, response.text
+        return response.json()
+
+    assert turn("what are the top priority works today")["items"]
+    assert turn("check it in Greenview Unique Lane")["items"][0]["id"] == key
+    assert "in progress" in turn("ok I have started work on this so change status of the complaint")["text"]
+    assert client.get(path).json()["status"] == "WorkInProgress"
+    image = client.post("/api/media", files={"file": ("fixed.png", fixture_image(True), "image/png")}).json()["id"]
+    verdict = "inconclusive"
+    async def compare(before, after):
+        return dict(comparison=verdict, confidence=.92, observations=["Repair summary"], limitations=[])
+    monkeypatch.setattr(providers, "compare", compare)
+    assert "couldn't verify" in turn("here is the evidence for " + key, [image])["text"]
+    assert client.get(path).json()["status"] == "WorkInProgress"
+    verdict = "resolved"
+    assert turn("retry")["repair"]["ready"]
+    assert client.get(path).json()["status"] == "WorkInProgress"
+    assert "awaiting verification" in turn("yes")["text"]
+    assert client.get(path).json()["status"] == "AdminVerified"
+    login("sanitation")
+    assert client.post("/api/chat", json={"text": "start work on " + key}).status_code == 404

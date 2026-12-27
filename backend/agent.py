@@ -99,6 +99,7 @@ class State(TypedDict, total=False):
     messages: list
     calls: list
     iterations: int
+    work_area: str
 
 
 def definition(name, summary, fields=None, required=()):
@@ -216,6 +217,10 @@ def create_graph(db, user, conversation):
 
     async def classify(state):
         description = state["text"]
+        previous = conversation.messages[-1] if conversation.messages and not state["request"].restart else {}
+        if (user.role == "admin" and previous.get("needs") == "work_area"
+                and 3 <= len(description) <= 100 and "?" not in description):
+            return {"work_area": description, "decision": {"intent": "cross_department_query", "category": "unknown"}}
         normalization = {}
         if state["transcripts"] and description:
             try:
@@ -240,6 +245,8 @@ def create_graph(db, user, conversation):
             result = await providers.run("jev", state=labelled, questions=providers.QUESTIONS)
             decision, source = result.value, result.metadata
         except providers.ProviderError as exc:
+            if exc.category != "configuration_required" and exc.retryable:
+                raise HTTPException(503, "The configured AI providers are temporarily unavailable. Your message is still in the composer. Please retry.") from exc
             if not exc.retryable:
                 raise HTTPException(422, "The classifier could not accept this input. Revise the message and try again.") from exc
             decision = rules(description, state["visuals"], user.role, bool(state["pending"]))
@@ -263,7 +270,10 @@ def create_graph(db, user, conversation):
         return {"decision": decision, "source": source, "text": description, "normalization": normalization}
 
     def choose(state):
-        if state["decision"]["intent"] == "civic_complaint" and user.role == "citizen":
+        request = state["request"]
+        continuing = state["pending"] and (request.place or request.media_ids or request.text_only)
+        evidence_first = not state["text"] and (request.place or request.media_ids)
+        if user.role == "citizen" and (state["decision"]["intent"] == "civic_complaint" or continuing or evidence_first):
             return "intake"
         return "context"
 
@@ -329,7 +339,7 @@ def create_graph(db, user, conversation):
         db.add(draft)
         db.flush()
         approval.start(db, "intake", draft.id)
-        return {"result": {"text": "Review this report and say “submit it” to send it.",
+        return {"result": {"text": "Here's your complaint preview. Shall I submit it for you?",
                            "preview": {"id": draft.id, "description": text, "location": place["label"],
                                        "has_coordinates": place["lat"] is not None and place["lng"] is not None,
                                        "department": DEPARTMENTS[decision["category"]], "urgency": decision["urgency"],
@@ -340,7 +350,11 @@ def create_graph(db, user, conversation):
         passages = retrieve(db, state["text"]) if intent == "general_question" else []
         role_file = "admin" if user.role == "admin" else "citizen"
         prompt = (ROOT / "prompts/shared_rules.txt").read_text() + (ROOT / f"prompts/{role_file}_system_prompt.txt").read_text()
-        prompt += "\nReply in the language of the latest user message. Use only English or an Indian language. Use English when unclear. Keep replies brief and plain, without Markdown. Users can say submit it after a preview or reply fixed, still broken, or request community verification with a complaint ID. Never direct them to buttons or request coordinates. Do not claim the submission service is down or promise a later alert without a tool result. Routing: " + json.dumps(state["decision"])
+        prompt += "\nReply in the language of the latest user message. Use only English or an Indian language. Use English when unclear. Keep replies brief and plain, without Markdown. Users can approve a preview with a natural reply like yes or approve or reply fixed, still broken, or request community verification with a complaint ID. Never direct them to buttons or request coordinates. Do not claim the submission service is down or promise a later alert without a tool result. Routing: " + json.dumps(state["decision"])
+        if intent == "cross_department_query":
+            prompt += "\nAsk for a street or area if it is missing. Otherwise look up ongoing work with the tool before answering."
+        if state.get("work_area"):
+            prompt += "\nThe latest user message supplies the area you asked for. Use it in find_cross_department_work."
         if passages:
             prompt += "\nPrototype policy excerpts: " + json.dumps(passages)
         recent = [] if state["request"].restart else conversation.messages[-10:]
@@ -374,11 +388,16 @@ def create_graph(db, user, conversation):
             if calls:
                 return {"calls": calls, "messages": [*state["messages"], {"role": "assistant", "content": msg.get("content"),
                                                                         "tool_calls": calls}]}
-            return {"calls": [], "result": {"text": msg.get("content") or "I couldn’t answer that request.",
-                                             "sources": state["context"]}}
+            answer = msg.get("content") or "I couldn’t answer that request."
+            if re.search(r"^(?:i(?:'m| am| will|'ll) |let me |one moment[, ]*)?(?:fetch(?:ing)?|check(?:ing)?|retriev(?:e|ing)|look(?:ing)? up|please wait)\b", answer.strip(), re.I) and len(answer) < 180 and "?" not in answer:
+                raise HTTPException(503, "I couldn't finish that lookup. Please retry or choose another model in Settings.")
+            result = {"text": answer, "sources": state["context"]}
+            if intent == "cross_department_query" and not state["iterations"] and not state.get("work_area") and "?" in answer:
+                result["needs"] = "work_area"
+            return {"calls": [], "result": result}
         except providers.ProviderError as exc:
             if exc.category != "configuration_required":
-                raise HTTPException(503, "I couldn’t reach the chat service. Please try again shortly.") from exc
+                raise HTTPException(503, "The configured conversation providers are temporarily unavailable. Please retry.") from exc
             tool_output = [m for m in state["messages"] if m["role"] == "tool"]
             if tool_output:
                 data = json.loads(tool_output[-1]["content"])
@@ -400,9 +419,10 @@ def create_graph(db, user, conversation):
                 match = ID_PATTERN.search(state["text"])
                 if tools[0]["function"]["name"] == "find_cross_department_work":
                     place = re.search(r"\b(?:in|on|near|at)\s+([^?.!]+)", state["text"], re.I)
-                    if not place:
-                        return {"calls": [], "result": {"text": "Which street or area should I check?"}}
-                    args = {"area": place[1], "category": None if state["decision"]["category"] == "unknown" else state["decision"]["category"]}
+                    area = state.get("work_area") or (place[1] if place else "")
+                    if not area:
+                        return {"calls": [], "result": {"text": "Which street or area should I check?", "needs": "work_area"}}
+                    args = {"area": area, "category": None if state["decision"]["category"] == "unknown" else state["decision"]["category"]}
                     name = "find_cross_department_work"
                 else:
                     name, args = ("get_complaint", {"id": match[0]}) if match else ("get_queue", {})
@@ -410,7 +430,7 @@ def create_graph(db, user, conversation):
             if state["context"]:
                 answer = "\n\n".join(f'{p["text"]} [{p["section"]}]' for p in state["context"])
             elif intent == "casual_conversation":
-                answer = "Hi! I can help you report a civic issue, check a complaint, or answer questions about Amal."
+                answer = "Hi! I can help you report a civic issue, check a complaint, or answer questions about JanSetu."
             else:
                 answer = "The conversation provider is unavailable. I can still help with civic reports and prototype policy questions."
             return {"calls": [], "result": {"text": answer, "sources": state["context"]}}

@@ -62,7 +62,7 @@ function IssueMapCanvas({issues, tiles, compact, focus, onPick, selectedPin}: Ma
   const [locationError, setLocationError] = useState("");
   function locate() {
     if (!window.isSecureContext) {
-      setLocationError("Open Amal over HTTPS or at http://127.0.0.1 on this device to use location.");
+      setLocationError("Open JanSetu over HTTPS or at http://127.0.0.1 on this device to use location.");
       return;
     }
     if (!navigator.geolocation) {
@@ -81,7 +81,7 @@ function IssueMapCanvas({issues, tiles, compact, focus, onPick, selectedPin}: Ma
       setLocationError("");
     }, error => {
       if (error.code === 1) {
-        setLocationError("Location permission was denied or blocked. Allow Location for this site, or open Amal in Chrome or Safari.");
+        setLocationError("Location permission was denied or blocked. Allow Location for this site, or open JanSetu in Chrome or Safari.");
       } else if (error.code === 3) {
         setLocationError("Location timed out. Check that Location Services are on, then try again.");
       } else {

@@ -8,10 +8,11 @@ import { Button } from "./components/ui/button";
 import { CategoryIcon, Dialog, Fault, StatusTag } from "./ui";
 const PinMap = lazy(() => import("./issue-map"));
 
+type RepairCheck = {passed: boolean; manual?: boolean; message: string; media: Media};
 type Comparison = {comparison: string; observations: string[]; limitations: string[]};
 type Action = "start" | "resolve" | "confirm" | "dispute" | "community" | "evidence" | "escalate";
 const actions: Record<Action, string> = {
-  start: "Start work", resolve: "Submit repair evidence", confirm: "Confirm resolution", dispute: "Dispute resolution",
+  start: "Start work", resolve: "Add repair evidence", confirm: "Confirm resolution", dispute: "Dispute resolution",
   community: "Request community verification", evidence: "Add evidence", escalate: "Escalate",
 };
 
@@ -49,20 +50,49 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
   }
   const [comparison, setComparison] = useState<Comparison>();
   const operation = useRef<{id: string; fingerprint: string; media: Media[]} | undefined>(undefined);
+  const [checks, setChecks] = useState<RepairCheck[]>([]);
+  const [checking, setChecking] = useState(false);
+  const [reviewed, setReviewed] = useState(false);
+  const generation = useRef(0);
+  const manual = checks.some(check => check.manual);
+  const ready = !checking && !!files.length && checks.length === files.length &&
+    checks.every(check => check.passed || (check.manual && reviewed));
+  async function checkPhotos(selected: File[], reuse: RepairCheck[] = []) {
+    const run = ++generation.current;
+    setFiles(selected); setChecks([]); setReviewed(false); setError(""); setChecking(true);
+    operation.current = undefined;
+    try {
+      for (const [index, file] of selected.entries()) {
+        const media = reuse[index]?.media ?? await upload(file);
+        if (generation.current !== run) return;
+        const result = await send<Omit<RepairCheck, "media">>(`/complaints/${id}/repair-check/${media.id}`, {});
+        if (generation.current !== run) return;
+        setChecks(previous => [...previous, {...result, media}]);
+      }
+    } catch (failure) {
+      if (generation.current === run) setError(err(failure));
+    } finally {
+      if (generation.current === run) setChecking(false);
+    }
+  }
+  function resetCheck() {
+    generation.current++;
+    setChecking(false); setChecks([]); setReviewed(false);
+  }
   const row = issue.data;
   const available: Action[] = row ? admin ?
     row.status === "NotResolved" ? ["start", "resolve", "escalate"] : row.status === "WorkInProgress" ? ["resolve", "escalate"] : [] :
     row.status === "AdminVerified" ? ["confirm", "dispute", ...(row.verification_state === "awaiting_community" ? [] : ["community"] as const), "evidence"] : ["evidence"] : [];
   function choose(next: Action) {
-    setAction(next); setNote(""); setFiles([]); setError(""); operation.current = undefined;
+    resetCheck(); setAction(next); setNote(""); setFiles([]); setError(""); operation.current = undefined;
   }
   async function apply() {
-    if (!action) return;
+    if (!action || busy || (action === "resolve" && !ready)) return;
     setError(""); setBusy(true);
     try {
       const fingerprint = JSON.stringify([action, note, files.map(x => [x.name, x.lastModified, x.size])]);
       if (operation.current?.fingerprint !== fingerprint) {
-        const media = await Promise.all(files.map(upload));
+        const media = action === "resolve" ? checks.map(check => check.media) : await Promise.all(files.map(upload));
         operation.current = {id: crypto.randomUUID(), fingerprint, media};
       }
       const pending = operation.current;
@@ -95,6 +125,18 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
         <figure key={item.id}>{item.mime.startsWith("image/") ?
           <a href={`/api/media/${item.media_id}`} target="_blank" rel="noreferrer"><img src={`/api/media/${item.media_id}`} alt={item.name}/></a> :
           <audio controls src={`/api/media/${item.media_id}`}/>}<figcaption>{item.kind.replace("_", " ")} · {item.name}</figcaption></figure>)}</div></>}
+      {admin && row.unchecked_repair && <div className="notice-box">
+        <strong>Repair photos were submitted without a passing photo check.</strong>
+        <p>If the photos do not match, reopen the complaint for new evidence. This will notify the reporter.</p>
+        <Button type="button" disabled={busy} onClick={async () => {
+          setBusy(true); setError("");
+          try {
+            await send(`/complaints/${id}/return-repair/${row.unchecked_repair}`, {});
+            setComparison(undefined);
+            await client.invalidateQueries();
+          } catch (failure) {setError(err(failure));} finally {setBusy(false);}
+        }}>Reopen for new evidence</Button>
+      </div>}
       {row.resolution && <Button variant="outline" disabled={busy} onClick={async () => {
         setBusy(true); setError("");
         try {setComparison(await api<Comparison>(`/complaints/${id}/comparison`));}
@@ -113,10 +155,23 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
         <h3>{actions[action]}</h3>
         {["resolve", "dispute", "escalate", "evidence"].includes(action) && <label>{action === "resolve" ? "Repair summary" : action === "evidence" ? "Notes (optional)" : "Reason"}
           <textarea required={action !== "evidence"} value={note} maxLength={4000} onChange={e => setNote(e.target.value)}/></label>}
-        {["resolve", "dispute", "evidence"].includes(action) && <EvidenceInput files={files} setFiles={setFiles} required={action !== "dispute"}/>}
+        {["resolve", "dispute", "evidence"].includes(action) && <fieldset disabled={busy}>
+          <EvidenceInput files={files} setFiles={action === "resolve" ? checkPhotos : setFiles} required={action !== "dispute"}/>
+        </fieldset>}
+        {action === "resolve" && <div className="repair-review" aria-live="polite">
+          {checks.map(check => <div className="notice-box" key={check.media.id}>
+            <img src={`/api/media/${check.media.id}`} alt="After repair"/>
+            <div><strong>{check.manual ? "Manual review needed" : check.passed ? "Repair appears complete" : "Repair could not be verified"}</strong>
+            <p>{check.message}</p></div>
+          </div>)}
+          {checking && <p>Checking photo {Math.min(checks.length + 1, files.length)} of {files.length} against the original...</p>}
+          {!checking && !!files.length && (checks.length !== files.length || checks.some(c => !c.passed && !c.manual)) &&
+            <Button type="button" variant="outline" onClick={() => checkPhotos(files, checks)}>Retry photo check</Button>}
+          {manual && <label className="check"><input type="checkbox" checked={reviewed} onChange={e => setReviewed(e.target.checked)}/>I reviewed the repair photos and confirm the work is complete.</label>}
+        </div>}
         {action === "community" && <p>Invite nearby opted-in citizens to verify this issue using an approximate location.</p>}
-        <div className="button-line"><Button disabled={busy}>{busy ? "Saving…" : actions[action]}</Button>
-          <Button variant="ghost" type="button" disabled={busy} onClick={() => setAction(undefined)}>Cancel</Button></div>
+        <div className="button-line"><Button type="submit" disabled={busy || (action === "resolve" && (!ready || !note.trim()))}>{busy ? "Saving…" : action === "resolve" ? "Submit" : actions[action]}</Button>
+          <Button variant="ghost" type="button" disabled={busy} onClick={() => {resetCheck(); setAction(undefined);}}>Cancel</Button></div>
       </form>}
       <Fault message={error}/>
     </>}

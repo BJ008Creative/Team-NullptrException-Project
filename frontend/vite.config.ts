@@ -8,13 +8,13 @@ export default defineConfig({
   resolve: {alias: {"@": fileURLToPath(new URL("./src", import.meta.url))}},
   plugins: [react(), tailwind(), VitePWA({
     registerType: "autoUpdate",
+    includeManifestIcons: false,
     manifest: {
-      name: "Amal", short_name: "Amal", description: "Civic issue reporting and verification",
+      name: "JanSetu", short_name: "JanSetu", description: "Civic issue reporting and verification",
       start_url: "/", display: "standalone", theme_color: "#31600d", background_color: "#f6fcfa",
-      icons: [{src: "/icon-192.png", sizes: "192x192", type: "image/png"},
-              {src: "/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any maskable"}],
+      icons: [{src: "/jansetu-logo.png", sizes: "2048x2048", type: "image/png"}],
     },
-    workbox: {navigateFallbackDenylist: [/^\/api\//], globPatterns: ["**/*.{js,css,html,png,woff2}"]},
+    workbox: {globIgnores: ["**/jansetu-logo.png"], navigateFallbackDenylist: [/^\/api\//], globPatterns: ["**/*.{js,css,html,png,woff2}"]},
   })],
   server: {proxy: {"/api": {target: "http://127.0.0.1:8000", changeOrigin: false}}},
 });

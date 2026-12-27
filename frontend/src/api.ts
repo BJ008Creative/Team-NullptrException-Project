@@ -8,7 +8,7 @@ export type Issue = {
 };
 export type Media = {id: string; name: string; mime: string};
 export type Pin = {lat: number; lng: number};
-export type Detail = Issue & {can_publish_pin: boolean; map_public: boolean;evidence: {id: string; media_id: string; kind: string; name: string; mime: string}[];
+export type Detail = Issue & {unchecked_repair?: number; can_publish_pin: boolean; map_public: boolean;evidence: {id: string; media_id: string; kind: string; name: string; mime: string}[];
   timeline: {status: Status; previous: Status | null; reason: string; at: string}[]};
 export type PublicIssue = Pick<Issue, "id" | "category" | "status"> & {lat: number; lng: number};
 export type Page<T> = {items: T[]; total: number};
@@ -19,7 +19,7 @@ export type Invitation = {department: string; photos: string[]; repair_at: strin
 export type Place = {label: string; lat: number | null; lng: number | null};
 export type Preview = {id: string; description: string; location: string; department: string; urgency: string; evidence_count: number; has_coordinates?: boolean};
 export type Message = {restart?: boolean;role: "user" | "assistant"; text: string; at: string; preview?: Preview; submitted?: string;
-  needs?: string; items?: Pick<Issue,"id"|"title"|"status"|"department">[];
+  needs?: string; items?: (Pick<Issue,"id"|"title"|"status"|"department"> & {priority?: number})[];
   sources?: {document: string; section: string; text: string}[]; media_ids?: string[]};
 
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -29,7 +29,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     throw new Error(typeof error.detail === "string" ? error.detail :
-      Array.isArray(error.detail) ? error.detail.map((item: {msg: string}) => item.msg).join(" ") : response.status >= 500 ? "Amal couldn’t reach the service. Please try again in a moment." : "Please check your message and try again.");
+      Array.isArray(error.detail) ? error.detail.map((item: {msg: string}) => item.msg).join(" ") : response.status >= 500 ? "JanSetu couldn’t reach the service. Please try again in a moment." : "Please check your message and try again.");
   }
   return response.json() as Promise<T>;
 }
