@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
@@ -53,6 +54,15 @@ class Chat(Input):
     restart: bool = False
     public: bool = False
     pin: MapPin | None = None
+
+
+class ComplaintEdit(Input):
+    description: Text
+    location: Short
+
+
+class FiledComplaintEdit(ComplaintEdit):
+    expected_updated_at: datetime
 
 
 class Approval(Input):

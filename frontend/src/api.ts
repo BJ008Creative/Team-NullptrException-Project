@@ -8,7 +8,7 @@ export type Issue = {
 };
 export type Media = {id: string; name: string; mime: string};
 export type Pin = {lat: number; lng: number};
-export type Detail = Issue & {unchecked_repair?: number; can_publish_pin: boolean; map_public: boolean;evidence: {id: string; media_id: string; kind: string; name: string; mime: string}[];
+export type Detail = Issue & {can_edit: boolean;unchecked_repair?: number; can_publish_pin: boolean; map_public: boolean;evidence: {id: string; media_id: string; kind: string; name: string; mime: string}[];
   timeline: {status: Status; previous: Status | null; reason: string; at: string}[]};
 export type PublicIssue = Pick<Issue, "id" | "category" | "status"> & {lat: number; lng: number};
 export type Page<T> = {items: T[]; total: number};
@@ -19,7 +19,7 @@ export type Invitation = {department: string; photos: string[]; repair_at: strin
 export type Place = {label: string; lat: number | null; lng: number | null};
 export type Preview = {id: string; description: string; location: string; department: string; urgency: string; evidence_count: number; has_coordinates?: boolean};
 export type Message = {restart?: boolean;role: "user" | "assistant"; text: string; at: string; preview?: Preview; submitted?: string;
-  action?: {label: string; verify?: string; issue?: string};
+  action?: {label: string; verify?: string; issue?: string; edit?: boolean};
   needs?: string; items?: (Pick<Issue,"id"|"title"|"status"|"department"> & {priority?: number})[];
   sources?: {document: string; section: string; text: string}[]; media_ids?: string[]};
 

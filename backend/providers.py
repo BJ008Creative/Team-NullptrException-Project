@@ -172,7 +172,7 @@ async def request(url, key, timeout, *, body=None, form=None, files=None):
             raise ProviderError("policy_rejection")
         if code == "tool_use_failed":
             raise ProviderError("tool_use_failed", True)
-        raise ProviderError(f"http_{status}", status in (401, 403, 404, 408, 429) or status >= 500)
+        raise ProviderError(f"http_{status}", status in (401, 402, 403, 404, 408, 429) or status >= 500)
     try:
         return response.json()
     except ValueError as exc:
@@ -261,6 +261,8 @@ def credentials_for(db, cap):
     candidates = [(settings.provider, settings.model)]
     if settings.fallback_enabled:
         candidates.append((settings.fallback_provider, settings.fallback_model))
+        if cap == "jev" and not any(provider == "openrouter" for provider, _ in candidates):
+            candidates.append(("openrouter", "openai/gpt-4.1-mini"))
     owner = account_id.get()
     personal = {}
     if owner:
@@ -268,6 +270,22 @@ def credentials_for(db, cap):
         rows = db.query(ProviderSetting).filter(ProviderSetting.id.in_(ids)).all()
         personal = {ids[row.id]: row.secret for row in rows if row.secret}
     credentials = []
+
+    def append_configured_fallbacks():
+        backups = candidates[1:] if settings.fallback_enabled else []
+        existing = {(provider, model, key) for provider, model, key, _ in credentials}
+        for provider, model in backups:
+            if not compatible(cap, provider, model):
+                continue
+            alternatives = []
+            if provider in personal:
+                alternatives.append((cipher().decrypt(personal[provider].encode()).decode(), PROVIDERS[provider][0]))
+            alternatives.append(key_and_url(db, provider))
+            for key, url in alternatives:
+                if key and (provider, model, key) not in existing:
+                    credentials.append((provider, model, key, url))
+                    existing.add((provider, model, key))
+
     if owner and cap in {"conversation", "planner", "classifier", "summary", "jev"}:
         preference = db.get(ProviderSetting, personal_id(owner, "chat"))
         if preference:
@@ -282,7 +300,9 @@ def credentials_for(db, cap):
                     secret, url = key_and_url(db, provider)
                 if secret:
                     credentials.append((provider, model, secret, url))
-            return settings, credentials
+            append_configured_fallbacks()
+            if credentials:
+                return settings, credentials
     if personal:
         # Prefer the configured model, then another compatible personal provider.
         choices = dict(candidates)
@@ -296,9 +316,9 @@ def credentials_for(db, cap):
             if name in personal and compatible(cap, name, model):
                 secret = cipher().decrypt(personal[name].encode()).decode()
                 credentials.append((name, model, secret, PROVIDERS[name][0]))
+        if credentials:
+            append_configured_fallbacks()
     if not credentials:
-        if cap == "jev" and settings.fallback_enabled and not any(p == "openrouter" for p, _ in candidates):
-            candidates.append(("openrouter", "openai/gpt-4.1-mini"))
         credentials = [(p, m, *key_and_url(db, p)) for p, m in candidates if compatible(cap, p, m)]
     return settings, credentials
 
@@ -352,7 +372,7 @@ async def run(cap, **kwargs):
             log_call(cap, provider, model, began, fallback, last.category)
             if not last.retryable:
                 raise last
-            if attempt < settings.retries and index + 1 == len(credentials) and last.category not in {"http_401", "http_403", "http_404", "invalid_response", "tool_use_failed"}:
+            if attempt < settings.retries and index + 1 == len(credentials) and last.category not in {"http_401", "http_402", "http_403", "http_404", "invalid_response", "tool_use_failed"}:
                 await asyncio.sleep(.3 * (attempt + 1))
             else:
                 break

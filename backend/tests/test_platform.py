@@ -380,7 +380,25 @@ def test_langgraph_iteration_limit(client, login, monkeypatch):
             "function": {"name": "get_queue", "arguments": "{}"}}]}, "test", "test")
     monkeypatch.setattr(providers, "run", loop)
     result = chat(client, text="Show the department queue")
-    assert "lookup limit" in result["text"] and len(calls) == agent.LIMIT
+    assert result["items"] and len(calls) == agent.LIMIT
+    assert result["text"] == "Here are the complaints I found."
+
+
+def test_lookup_results_survive_provider_failure_after_tool_call(client, login, monkeypatch):
+    login("citizen")
+
+    async def model(cap, **kwargs):
+        if cap == "jev":
+            raise providers.ProviderError("configuration_required", True)
+        if kwargs["messages"][-1]["role"] == "tool":
+            raise providers.ProviderError("http_429", True)
+        return providers.Result({"tool_calls": [{"id": "queue", "type": "function", "function": {
+            "name": "get_queue", "arguments": "{}",
+        }}]}, "test", "test")
+
+    monkeypatch.setattr(providers, "run", model)
+    result = chat(client, text="List all my requests")
+    assert result["text"] == ("Here are the complaints I found." if result["items"] else "No matching complaints were found.")
 
 
 def test_whisper_provenance_and_editable_canonical(client, login, monkeypatch):
@@ -487,6 +505,24 @@ def test_personal_keys_are_scoped_and_used(monkeypatch):
         finally:
             providers.account_id.reset(token)
         assert tried == [m.split(":")[1] for m in models]
+        monkeypatch.setenv("OPENROUTER_API_KEY", "synthetic-openrouter-fallback")
+        attempted = []
+
+        async def failover(cap, provider, model, secret, *args, **kwargs):
+            attempted.append((provider, model))
+            if provider == "groq":
+                raise providers.ProviderError("http_429", True)
+            assert secret == "synthetic-openrouter-fallback"
+            return {"content": "Scoped complaint list."}, None
+
+        monkeypatch.setattr(providers, "invoke", failover)
+        token = providers.account_id.set(owner)
+        try:
+            result = asyncio.run(providers.run("planner", messages=[]))
+        finally:
+            providers.account_id.reset(token)
+        assert result.provider == "openrouter" and result.fallback
+        assert attempted == [("groq", model.split(":")[1]) for model in models] + [("openrouter", "openai/gpt-4.1-mini")]
         switch("neighbor")
         assert client.get(route).json()["models"] == []
         assert not any(client.get(path).json().values())
@@ -975,3 +1011,57 @@ def test_bulk_close_prompt_reaches_llm_and_enforces_role_limits(client, login, m
     reply = chat(client, text="Please do something special with this.", restart=True)
     assert "cannot start work" in reply["text"]
     assert client.get("/api/complaints/" + citizen_key).json()["status"] == "NotResolved"
+
+
+def test_chat_preview_edit_revalidates_and_replaces_preview(client, login):
+    login("citizen")
+    thread = client.post("/api/chat/threads").json()["id"]
+    chat_url = f"/api/chat?thread={thread}"
+    image = photo(client)
+    draft = client.post(chat_url, json={"text": "A pothole blocks the eastbound lane on Sapphire Terrace",
+                                        "media_ids": [image]}).json()["preview"]
+    payload = {"description": "A pothole blocks the westbound lane", "location": "Quartz Terrace"}
+    url = f"/api/chat/drafts/{draft['id']}"
+    assert client.put(url, json=payload).status_code == 404
+    changed = client.put(f"{url}?thread={thread}", json=payload)
+    assert changed.is_success, changed.text
+    preview = changed.json()["preview"]
+    assert preview["id"] != draft["id"]
+    assert preview["description"] == payload["description"]
+    assert preview["location"] == payload["location"]
+    assert preview["evidence_count"] == 1
+    old = client.post(f"/api/chat/approve?thread={thread}", json={"draft_id": draft["id"], "approved": True})
+    assert old.status_code == 409
+    mismatch = client.put(f"/api/chat/drafts/{preview['id']}?thread={thread}",
+                          json={"description": "Garbage bags are piling up", "location": payload["location"]})
+    assert mismatch.is_success, mismatch.text
+    assert mismatch.json()["needs"] == "consistency"
+    assert client.post(f"/api/chat/approve?thread={thread}",
+                       json={"draft_id": preview["id"], "approved": True}).status_code == 409
+
+
+def test_citizen_can_edit_filed_complaint_in_chat_until_work_starts(client, login):
+    login("citizen")
+    key = report(client, {"label": "Verdant Review Road"}, description="Large pothole next to a footpath")
+    url = f"/api/complaints/{key}"
+    edit_url = f"/api/chat/complaints/{key}"
+    row = client.get(url).json()
+    assert row["can_edit"]
+    assert chat(client, text=f"Edit complaint {key}")["action"]["edit"]
+    payload = {"description": "Deep pothole next to the crossing", "location": "Verdant Crossing",
+               "expected_updated_at": row["updated_at"]}
+    login("neighbor")
+    assert client.put(edit_url, json=payload).status_code == 404
+    login("citizen")
+    updated = client.put(edit_url, json=payload)
+    assert updated.is_success, updated.text
+    assert updated.json()["items"][0]["id"] == key
+    assert client.put(edit_url, json=payload).status_code == 409
+    login("roads")
+    new = client.get(url).json()
+    assert new["description"] == payload["description"] and new["location"] == payload["location"]
+    assert new["status"] == "NotResolved" and new["category"] == row["category"]
+    assert act(client, key, "start").is_success
+    login("citizen")
+    assert not client.get(url).json()["can_edit"]
+    assert client.put(edit_url, json={**payload, "expected_updated_at": new["updated_at"]}).status_code == 409

@@ -21,12 +21,15 @@ from sqlalchemy.orm import Session as OrmSession
 from . import admin_chat, agent, approval, providers
 from .db import (
     DEMO, ROOT, SERVERLESS, AdminInviteUse, Membership, MediaPayload, Audit, Complaint, Content, Conversation, ChatThread, Draft, Evidence, LoginSession, Media,
-    Notification, Operation, Preference, Report, ProviderSetting, Session, User, Verification, now,
+    Notification, Operation, Preference, Report, ProviderSetting, Session, Timeline, User, Verification, now,
 )
 from .map_region import SOUTH_INDIA_BOUNDS, in_south_india
-from .schemas import Action, AdminRegister, Approval, Chat, CommunityResponse, Credential, Login, MapPin, Preferences, Register, Settings
+from .schemas import (
+    Action, AdminRegister, Approval, Chat, CommunityResponse, ComplaintEdit, Credential,
+    FiledComplaintEdit, Login, MapPin, Preferences, Register, Settings,
+)
 from .services import (
-    DEPARTMENTS, MEDIA_ROOT, SPEECH_LANGUAGES, attach, audit, bad, can_publish_pin, config, current_resolution, details,
+    DEPARTMENTS, MEDIA_ROOT, SPEECH_LANGUAGES, attach, audit, bad, can_edit_complaint, can_publish_pin, config, current_resolution, details,
     evidence_json, get_issue, issue_json, maintenance, media_bytes, media_for, notify_department, provenance,
     query_queue, request_community, require, resolution_event, scope, submit_draft, transition,
 )
@@ -652,6 +655,21 @@ async def chat(payload: Chat, request: Request, db: Db, user: Account):
         if command:
             return await repair_in_chat(db, user, payload, request, convo, command)
     result = None
+    edit = re.fullmatch(r"(?:please )?(?:edit|update|correct) (?:my |the |this )?(?:complaint|report|preview)?\s*"
+                        r"(?P<key>CV-[A-F0-9]{4,8})?[.! ]*", text, re.I)
+    if citizen and edit and not (payload.media_ids or payload.place):
+        recent = convo.messages[-1] if convo.messages and not payload.restart else {}
+        if edit["key"]:
+            issue = get_issue(db, user, edit["key"])
+            if can_edit_complaint(db, user, issue):
+                result = {"text": f"Edit the description or location of {issue.id}.",
+                          "action": {"label": "Edit complaint", "issue": issue.id, "edit": True}}
+            else:
+                result = {"text": "This complaint can only be edited before work starts and before other reports are linked."}
+        elif recent.get("preview"):
+            result = {"text": "Edit your complaint preview before submitting.", "preview": recent["preview"]}
+        else:
+            result = {"text": "Include the complaint ID, for example “edit complaint CV-1234ABCD”."}
     awaiting_tool = bool(convo.messages and not payload.restart and convo.messages[-1].get("tool_approval")
                          and SUBMIT.fullmatch(text) and not (payload.place or payload.media_ids))
     if user.role == "admin" and not payload.restart and not awaiting_tool:
@@ -704,6 +722,71 @@ async def chat(payload: Chat, request: Request, db: Db, user: Account):
     return reply
 
 
+@app.put("/api/chat/drafts/{key}")
+async def edit_chat_draft(key: str, payload: ComplaintEdit, db: Db, user: Account, thread: str = "main"):
+    require(user, "citizen")
+    db.scalar(select(User).where(User.id == user.id).with_for_update())
+    convo = conversation(db, user, True, thread)
+    draft = db.get(Draft, key)
+    if not draft or draft.owner_id != user.id or draft.data.get("thread", "main") != thread:
+        bad("This preview is unavailable.", 404)
+    latest = convo.messages[-1].get("preview") if convo.messages else None
+    if draft.complaint_id or draft.data.get("superseded") or not latest or latest["id"] != key:
+        bad("Open the latest complaint preview to edit it.", 409)
+    data = draft.data
+    place = {"label": payload.location, "lat": None, "lng": None}
+    if payload.location == data["location"]:
+        place.update(lat=data.get("lat"), lng=data.get("lng"))
+    if not agent.usable_place(place):
+        bad("Enter a specific street or nearby landmark.", 422)
+    request = Chat(text=payload.description, place=place, media_ids=data["media_ids"])
+    state = await agent.create_graph(db, user, convo).ainvoke(
+        {"request": request, "editing_draft": True}, {"recursion_limit": 24})
+    result = state["result"]
+    draft.data = {**data, "superseded": True}
+    convo.pending = state.get("pending")
+    reply = agent.persist_response(db, user, convo, "Edit complaint preview", result)
+    db.commit()
+    return reply
+
+
+@app.put("/api/chat/complaints/{key}")
+def edit_filed_complaint(key: str, payload: FiledComplaintEdit, db: Db, user: Account, thread: str = "main"):
+    require(user, "citizen")
+    db.scalar(select(User).where(User.id == user.id).with_for_update())
+    convo = conversation(db, user, True, thread)
+    issue = get_issue(db, user, key, True)
+    if not can_edit_complaint(db, user, issue):
+        bad("Only the original reporter can edit an unshared complaint before work starts.", 409)
+    if utc(issue.updated_at) != utc(payload.expected_updated_at):
+        bad("This complaint changed. Reopen it to review the latest details before editing.", 409)
+    changed_location = payload.location != issue.location
+    if changed_location and issue.public:
+        bad("Use Update public map pin to change a published location.", 422)
+    if changed_location and not agent.usable_place({"label": payload.location}):
+        bad("Enter a specific street or nearby landmark.", 422)
+    if payload.description == issue.description and not changed_location:
+        bad("Change the description or location before saving.", 422)
+    previous = {"title": issue.title, "description": issue.description, "location": issue.location,
+                "lat": issue.lat, "lng": issue.lng}
+    issue.description = payload.description
+    issue.title = payload.description.splitlines()[0][:86]
+    if changed_location:
+        issue.location = payload.location
+        issue.lat = issue.lng = None
+    issue.updated_at = now()
+    db.add(Timeline(complaint_id=issue.id, actor_id=user.id, previous=issue.status, status=issue.status,
+                    reason="The reporter corrected the complaint details."))
+    audit(db, user, "complaint_edited", issue.id, previous=previous,
+          description=issue.description, location=issue.location)
+    notify_department(db, issue, f"The reporter updated {issue.id}. Review the complaint details.",
+                      f"edit:{issue.id}:{issue.updated_at.isoformat()}")
+    result = {"text": f"Complaint {issue.id} was updated.", "items": [agent.slim(issue_json(db, issue))]}
+    reply = agent.persist_response(db, user, convo, f"Edit complaint {issue.id}", result)
+    db.commit()
+    return reply
+
+
 @app.post("/api/chat/approve")
 def approve(payload: Approval, db: Db, user: Account, thread: str = "main"):
     return submit_preview(payload, db, user, "Approve complaint", thread)
@@ -719,6 +802,8 @@ def submit_preview(payload, db, user, label, thread):
     if draft.data.get("thread", "main") != thread:
         bad("This preview belongs to another chat.", 409)
     replay = bool(draft.complaint_id)
+    if draft.data.get("superseded") and not replay:
+        bad("This preview was replaced. Use the latest preview to submit.", 409)
     if payload.place and not replay:
         draft.data = {**draft.data, "location": payload.place.label, "lat": payload.place.lat, "lng": payload.place.lng}
     if not agent.usable_place({"label": draft.data["location"], "lat": draft.data.get("lat"),

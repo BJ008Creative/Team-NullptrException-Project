@@ -1,4 +1,4 @@
-import { useId, useEffect, useRef, useState, type ReactNode } from "react";
+import { useId, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowUpRight, CircleCheck, Construction, Droplets, Flag, Lamp, Leaf, MapPin, Navigation, Trash2 } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { type Issue, type PublicIssue, type Status, categories, statusLabels, date } from "./api";
@@ -24,6 +24,37 @@ export function Fault({message, onDismiss}: {message?: string; onDismiss?: () =>
       onDismiss?.();
     }}>&#215;</button>
   </div> : null;
+}
+
+export function ComplaintEditForm({description, location, lockLocation = false, onSave, onCancel}: {
+  description: string; location: string; lockLocation?: boolean;
+  onSave: (description: string, location: string) => Promise<void>; onCancel: () => void;
+}) {
+  const [draftDescription, setDescription] = useState(description);
+  const [draftLocation, setLocation] = useState(location);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const changed = draftDescription.trim() !== description || draftLocation.trim() !== location;
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setBusy(true);
+    setError("");
+    try { await onSave(draftDescription.trim(), draftLocation.trim()); }
+    catch (failure) { setError(failure instanceof Error ? failure.message : "Unable to save your changes."); }
+    finally { setBusy(false); }
+  }
+  return <form className="form action-form" onSubmit={submit}>
+    <label>Description<textarea rows={4} maxLength={4000} required value={draftDescription}
+      onChange={event => setDescription(event.target.value)}/></label>
+    <label>Street or landmark<input maxLength={250} required value={draftLocation} readOnly={lockLocation}
+      onChange={event => setLocation(event.target.value)}/></label>
+    {lockLocation && <p>Use Update public map pin to move a published location.</p>}
+    <Fault message={error} onDismiss={() => setError("")}/>
+    <div className="button-line">
+      <Button type="submit" disabled={busy || !changed || !draftDescription.trim() || !draftLocation.trim()}>{busy ? "Saving…" : "Save changes"}</Button>
+      <Button variant="outline" type="button" onClick={onCancel} disabled={busy}>Cancel</Button>
+    </div>
+  </form>;
 }
 
 export function Empty({title, text}: {title: string; text: string}) {

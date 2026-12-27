@@ -6,7 +6,7 @@ import { CircleUserRound, Upload,  ArrowRight, ArrowUp, AudioLines, Check, Locat
   Mic, Paperclip, ShieldCheck, Sparkles, Square, X } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { api, categories, err, send, upload, type Page, type Notice, type ProviderInfo, type Account, type Invitation, type Media, type Message, type Place, type Pin, type Preview } from "./api";
-import { Dialog, QueryState, Fault, StatusTag } from "./ui";
+import { ComplaintEditForm, Dialog, QueryState, Fault, StatusTag } from "./ui";
 import { IssueDetail } from "./issues";
 const PinMap = lazy(() => import("./issue-map"));
 
@@ -129,6 +129,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   const client = useQueryClient();
   const [params, setParams] = useSearchParams();
   const issue = params.get("issue");
+  const [editingPreview, setEditingPreview] = useState<Preview>();
   const invite = params.get("verify");
   const admin = user.role === "admin";
   const briefing = useQuery({queryKey: ["issues", "summary"], queryFn: () => api<Record<string, number>>("/complaint-summary"), enabled: admin});
@@ -432,7 +433,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   const latestPreview = messages.at(-1)?.preview?.id;
   function dismiss() {
     const next = new URLSearchParams(params);
-    next.delete("issue"); next.delete("verify");
+    next.delete("issue"); next.delete("verify"); next.delete("edit");
     setParams(next, {replace:true});
   }
   return <section className="chat-wrap">
@@ -469,6 +470,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
                 <dl><div><dt>Location</dt><dd>{(pending && place?.label) || preview.location}</dd></div><div><dt>Department</dt><dd>{preview.department}</dd></div>
                 {preview.evidence_count > 0 && <div><dt>Evidence</dt><dd>{preview.evidence_count} {preview.evidence_count === 1 ? "file" : "files"}</dd></div>}</dl>
                 {pending && <>
+                  <Button type="button" variant="outline" disabled={busy || uploading} onClick={() => setEditingPreview(preview)}>Edit complaint</Button>
                   <label className="check"><input type="checkbox" checked={!!disclose[preview.id]}
                     onChange={e => setDisclose(current => ({...current, [preview.id]: e.target.checked}))}/> Show the approximate issue on the public map</label>
                   {disclose[preview.id] && <><Button type="button" variant="outline" onClick={() => setPinDraft({id: preview.id})}>Choose public map pin</Button>
@@ -480,8 +482,11 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
               {message.needs === "location" && message === messages.at(-1) && <Button className="share-location" disabled={busy} onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
               {message.needs === "consistency" && message === messages.at(-1) && <Button variant="outline" disabled={busy} onClick={() => turn(text, {text_only: true})}>Continue with text only</Button>}
               {message.action && <Button variant="outline" asChild><Link to={`?${new URLSearchParams({
-                thread: threadId, ...(message.action.verify ? {verify: message.action.verify} : {issue: message.action.issue!}),
+                thread: threadId, ...(message.action.verify ? {verify: message.action.verify} : {issue: message.action.issue!, ...(message.action.edit ? {edit: "1"} : {})}),
               })}`}>{message.action.label}<ArrowRight size={16}/></Link></Button>}
+              {!admin && message.submitted && message.items?.[0] && <Button variant="outline" asChild>
+                <Link to={`?${new URLSearchParams({thread: threadId, issue: message.items[0].id})}`}>View complaint</Link>
+              </Button>}
               {!message.submitted && !!message.items?.length && <div className="chat-issues">{message.items.map(item =>
                 <Link to={`?${new URLSearchParams({...Object.fromEntries(params), issue:item.id})}`} key={item.id}><span>{item.title || item.id}<small>{item.id} · {item.department}{admin && item.priority != null ? " · Priority " + item.priority : ""}</small></span>
                   <StatusTag status={item.status}/></Link>)}</div>}
@@ -553,7 +558,26 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
     </div>
     </div>
     {picker && <LocationPicker value={place} onClose={() => setPicker(false)} onSave={next => {setPicker(false); if (admin) setPlace(next); else void turn("", {}, {place: next}); composer.current?.focus();}}/>}
-    {issue && <IssueDetail id={issue} admin={admin} onClose={dismiss}/>}
+    {editingPreview && <Dialog title="Edit complaint preview" onClose={() => setEditingPreview(undefined)}>
+      <ComplaintEditForm description={editingPreview.description} location={editingPreview.location}
+        onCancel={() => setEditingPreview(undefined)} onSave={async (description, location) => {
+          const reply = await send<Message>(`/chat/drafts/${editingPreview.id}${query}`, {description, location}, "PUT");
+          followLatest.current = true;
+          setPlace(null);
+          if (reply.preview && disclose[editingPreview.id]) {
+            const nextId = reply.preview.id;
+            setDisclose(current => ({...current, [nextId]: true}));
+            if (pinDraft?.id === editingPreview.id && location === editingPreview.location) {
+              setPinDraft({id: nextId, pin: pinDraft.pin});
+            } else setPinDraft(undefined);
+          } else setPinDraft(undefined);
+          setEditingPreview(undefined);
+          setAnnouncement(reply.text);
+          await client.invalidateQueries({queryKey: ["chat"]});
+        }}/>
+    </Dialog>}
+    {issue && <IssueDetail key={`${issue}:${params.get("edit")}`} id={issue} admin={admin} onClose={dismiss}
+      chatThread={threadId} openEditor={params.get("edit") === "1"}/>}
 
     {invite && invitations.error && <Dialog title="Verification invitation" onClose={dismiss}><QueryState query={invitations}/></Dialog>}
     {invite && !activeInvitation && !invitations.error && !invitations.isPending && <Dialog title="Verification invitation" onClose={dismiss}><Fault message="This verification invitation is unavailable."/></Dialog>}

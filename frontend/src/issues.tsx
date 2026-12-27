@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Camera, CircleCheck, Clock3, Flag, MapPin, ShieldCheck, UsersRound } from "lucide-react";
 import { api, categories, date, err, send, statusLabels, upload, type Detail, type Invitation, type Media, type Pin } from "./api";
 import { Button } from "./components/ui/button";
-import { CategoryIcon, Dialog, Fault, StatusTag } from "./ui";
+import { CategoryIcon, ComplaintEditForm, Dialog, Fault, StatusTag } from "./ui";
 const PinMap = lazy(() => import("./issue-map"));
 
 type RepairCheck = {passed: boolean; manual?: boolean; message: string; media: Media};
@@ -43,7 +43,10 @@ function EvidenceInput({files, setFiles, required = false}: {files: File[]; setF
       }}/></label><Fault message={overflow} onDismiss={() => setOverflow("")}/></>;
 }
 
-export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string; admin: boolean; onClose: () => void; readOnly?: boolean}) {
+export function IssueDetail({id, admin, onClose, readOnly = false, chatThread, openEditor = false}: {
+  id: string; admin: boolean; onClose: () => void; readOnly?: boolean; chatThread?: string; openEditor?: boolean;
+}) {
+  const [editing, setEditing] = useState(openEditor);
   const client = useQueryClient();
   const issue = useQuery({queryKey: ["issue", id], queryFn: () => api<Detail>(`/complaints/${id}`)});
   const [action, setAction] = useState<Action>();
@@ -128,6 +131,16 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
         <span><UsersRound size={15}/>{row.reporters} {row.reporters === 1 ? "reporter" : "reporters"}</span>
         {admin && <span><Flag size={15}/>Priority {row.priority}</span>}</div>
       <p className="description">{row.description}</p>
+      {chatThread && row.can_edit && (editing ?
+        <ComplaintEditForm description={row.description} location={row.location} lockLocation={row.map_public}
+          onCancel={() => setEditing(false)} onSave={async (description, location) => {
+            await send(`/chat/complaints/${id}?thread=${encodeURIComponent(chatThread)}`,
+              {description, location, expected_updated_at: row.updated_at}, "PUT");
+            await client.invalidateQueries();
+            onClose();
+          }}/> :
+        <Button type="button" variant="outline" disabled={busy} onClick={() => setEditing(true)}>Edit complaint</Button>)}
+      {chatThread && editing && !row.can_edit && <p>This complaint can only be edited before work starts and before other reports are linked.</p>}
       {row.can_publish_pin && <Button variant="outline" onClick={() => setPlacingPin(value => !value)}>
         {placingPin ? "Close pin picker" : row.map_public && row.lat !== null ? "Update public map pin" : "Add public map pin"}
       </Button>}

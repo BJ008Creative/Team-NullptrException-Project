@@ -105,6 +105,7 @@ class State(TypedDict, total=False):
     work_area: str
     tool_items: list
     pending_repair: dict | None
+    editing_draft: bool
     tool_approval: dict | None
     tool_command: dict | None
 
@@ -312,7 +313,7 @@ def create_graph(db, user, conversation, tool_handlers=None):
 
     async def preprocess(state):
         request = state["request"]
-        pending = None if request.restart else conversation.pending
+        pending = None if request.restart or state.get("editing_draft") else conversation.pending
         original = request.text.strip()
         if pending and re.fullmatch(r"(?:continue with )?text only[.! ]*", original, re.I):
             request.text_only = True
@@ -432,7 +433,7 @@ def create_graph(db, user, conversation, tool_handlers=None):
         request = state["request"]
         continuing = state["pending"] and (request.place or request.media_ids or request.text_only)
         evidence_first = not state["text"] and (request.place or request.media_ids)
-        if user.role == "citizen" and (state["decision"]["intent"] == "civic_complaint" or continuing or evidence_first):
+        if user.role == "citizen" and (state.get("editing_draft") or state["decision"]["intent"] == "civic_complaint" or continuing or evidence_first):
             return "intake"
         return "context"
 
@@ -544,6 +545,21 @@ def create_graph(db, user, conversation, tool_handlers=None):
         ordered.extend(tool for tool in ALL_TOOLS if tool["function"]["name"] not in preferred)
         return ordered
 
+    def completed_lookup(state):
+        ids = {call.get("id") for message in state["messages"] if message["role"] == "assistant"
+               for call in message.get("tool_calls", []) if isinstance(call, dict)
+               and isinstance(call.get("function"), dict)
+               and call["function"].get("name") in {"get_complaint", "get_queue", "find_cross_department_work"}}
+        for message in reversed(state["messages"]):
+            if message["role"] != "tool" or message["tool_call_id"] not in ids:
+                continue
+            value = json.loads(message["content"])
+            if isinstance(value, list) or isinstance(value, dict) and "id" in value:
+                items = state.get("tool_items") or []
+                text = "Here are the complaints I found." if items else "No matching complaints were found."
+                return {"text": text, "items": items}
+        return None
+
     async def planner(state):
         if state.get("tool_command"):
             command = state["tool_command"]
@@ -567,7 +583,8 @@ def create_graph(db, user, conversation, tool_handlers=None):
         intent = state["decision"]["intent"]
         maxed = state["iterations"] >= LIMIT
         if maxed:
-            return {"calls": [], "result": {"text": "I reached the lookup limit. Ask about one complaint or area at a time."}}
+            result = completed_lookup(state) or {"text": "I reached the lookup limit. Ask about one complaint or area at a time."}
+            return {"calls": [], "result": result}
         if intent == "general_question" and not state["context"] and not providers.configured(db, "conversation"):
             return {"calls": [], "result": {"text": "The prototype policy does not cover that question."}}
         try:
@@ -591,6 +608,9 @@ def create_graph(db, user, conversation, tool_handlers=None):
             return {"calls": [], "result": response}
         except providers.ProviderError as exc:
             if exc.category != "configuration_required":
+                found = completed_lookup(state) if exc.retryable else None
+                if found:
+                    return {"calls": [], "result": found}
                 raise HTTPException(503, "The configured conversation providers are temporarily unavailable. Please retry.") from exc
             tool_output = [m for m in state["messages"] if m["role"] == "tool"]
             if tool_output:
