@@ -28,7 +28,7 @@ const citizenNav = [
   {path: "chat", text: "Assistant", icon: MessageSquareText},
   {path: "settings", text: "Settings", icon: Settings},
   {path: "complaints", text: "My complaints", icon: ClipboardList},
-  {path: "map", text: "Issue map", icon: ClipboardList},
+  {path: "map", text: "Issue map", icon: Map},
   {path: "verification", text: "Verification", icon: ShieldCheck},
 ];
 const adminNav = [
