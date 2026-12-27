@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from backend import agent, providers, services
-from backend.db import Audit, ProviderSetting, Report, Session, WorkflowCheckpoint
+from backend.db import Audit, Draft, Evidence, Media, ProviderSetting, Report, Session, User, WorkflowCheckpoint, now
 from backend.main import app
 from backend.seed import fixture_image
 
@@ -183,7 +183,53 @@ def test_missing_location_and_cross_department(client, login):
     login("roads")
     answer = chat(client, text="Is there drainage work on Oak Avenue?")
     assert any(item["department"] == "Water & Drainage" for item in answer["items"])
+    assert any(item["location"] == "Oak Avenue" for item in answer["items"])
     assert "reporter" not in str(answer["items"]).lower()
+
+
+def test_contradictory_lighting_report_requires_clarification(client, login):
+    login("citizen")
+    response = chat(client, text="The streetlight is working, but it has not turned on for several days.", restart=True)
+    assert response["needs"] == "description"
+    assert "Which part should I record" in response["text"]
+    assert "preview" not in response
+
+
+def test_abandoned_draft_media_is_cleaned_but_submitted_media_is_retained(client, login, monkeypatch):
+    from datetime import timedelta
+
+    monkeypatch.setenv("DRAFT_MEDIA_RETENTION_HOURS", "1")
+    login("citizen")
+    abandoned_media = photo(client, "abandoned.png")
+    with Session.begin() as db:
+        owner = db.scalar(select(User.id).where(User.email == "citizen@civicdesk.test"))
+        media = db.get(Media, abandoned_media)
+        media.created_at = now() - timedelta(hours=2)
+        db.add(Draft(owner_id=owner, data={"media_ids": [abandoned_media]},
+                     created_at=now() - timedelta(hours=2)))
+    with Session.begin() as db:
+        services.maintenance(db)
+    with Session() as db:
+        assert db.get(Media, abandoned_media) is None
+
+    active_media = photo(client, "active.png")
+    with Session.begin() as db:
+        owner = db.scalar(select(User.id).where(User.email == "citizen@civicdesk.test"))
+        db.get(Media, active_media).created_at = now() - timedelta(hours=2)
+        db.add(Draft(owner_id=owner, data={"media_ids": [active_media]}))
+    with Session.begin() as db:
+        services.maintenance(db)
+    with Session() as db:
+        assert db.get(Media, active_media) is not None
+
+    submitted = report(client, {"label": "Synthetic Retained Media Lane"}, with_image=True)
+    with Session.begin() as db:
+        media_id = db.scalar(select(Evidence.media_id).where(Evidence.complaint_id == submitted))
+        db.get(Media, media_id).created_at = now() - timedelta(hours=2)
+    with Session.begin() as db:
+        services.maintenance(db)
+    with Session() as db:
+        assert db.get(Media, media_id) is not None
 
 
 def test_provider_validation_secret_and_fallback(client, login, monkeypatch):

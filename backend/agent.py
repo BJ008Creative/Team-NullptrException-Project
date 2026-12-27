@@ -143,6 +143,11 @@ def named_place(text, *, follow_up=False):
     candidates = parts[1:] or ([text] if follow_up else [])
     for part in candidates:
         label = re.split(r"[.!?\n]", part)[0].strip(" ,")[:250]
+        # Temporal phrases are not usable locations. In particular, a
+        # contradictory lighting report such as "not turned on for several
+        # days" must not turn its duration into the complaint location.
+        if re.fullmatch(r"(?:for|since)\s+(?:several|many|a few|\d+)\s+(?:day|days|week|weeks|month|months|hour|hours)\b.*", label, re.I):
+            continue
         candidate = {"label": label, "lat": None, "lng": None}
         if usable_place(candidate):
             return candidate
@@ -281,12 +286,19 @@ def create_graph(db, user, conversation):
         relevance = decision["image_relevance"]
         threshold = settings["consistency"]
         waiting = None
+        contradictory_lighting = bool(re.search(
+            r"\b(?:working|works|functional)\b.*\b(?:not|hasn't|has not|never)\b.*\b(?:turn(?:ed)?|light)\b"
+            r"|\b(?:not|hasn't|has not|never)\b.*\b(?:turn(?:ed)?|light)\b.*\b(?:working|works|functional)\b",
+            text, re.I | re.S)) and decision.get("category") == "lighting"
         if images and (any(i.get("error") for i in images) or (score is not None and score < threshold)
                        or (relevance is not None and relevance < threshold)):
             waiting = "consistency"
             observations = "; ".join(o for image in images for o in image.get("observations", []))[:280]
             answer = ("The image and description need another look. " + (observations + " " if observations else "") +
                       "Describe what the image shows, attach a replacement, or continue with text only.")
+        elif contradictory_lighting:
+            waiting = "description"
+            answer = "Your description says the streetlight is working but also has not turned on. Which part should I record as the problem?"
         elif not text or decision["category"] == "unknown":
             waiting = "description"
             answer = "What happened? Describe the civic issue in a few words so I can route it to the right department."

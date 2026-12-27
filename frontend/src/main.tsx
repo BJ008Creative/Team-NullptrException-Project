@@ -248,15 +248,6 @@ function ResidentSettings({user}: {user: Account}) {
     {user.role === "citizen" && <details>
       <summary>Community preferences</summary>
       <CommunityPreferences/>
-      <div className="settings-links">
-        <Link to="/citizen/verification">Verification status</Link>
-        <Link to="/citizen/map">Issue map</Link>
-        <label>Voice language <select defaultValue={localStorage.getItem("amal-language") || ""}
-          onChange={e => localStorage.setItem("amal-language", e.target.value)}>
-          <option value="">Auto language</option>{user.languages?.map(code =>
-            <option key={code} value={code}>{new Intl.DisplayNames(["en"], {type:"language"}).of(code)}</option>)}
-        </select></label>
-      </div>
     </details>}
     <details open={user.role === "admin" || params.has("keys")}>
       <summary>Developer Tools</summary>
