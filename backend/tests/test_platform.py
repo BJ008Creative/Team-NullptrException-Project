@@ -108,12 +108,34 @@ def test_approval_duplicate_priority_and_notification(client, login):
     assert any(row["id"] == issue and "location" not in row for row in client.get("/api/public").json())
 
 
-def test_human_resolution_and_dispute(client, login):
+def test_human_resolution_and_dispute(client, login, monkeypatch):
     login("citizen")
     key = report(client, {"label": "Synthetic Willow Intersection", "lat": None, "lng": None}, with_image=True)
     login("roads")
     assert act(client, key, "resolve", "Resurfaced the street").status_code == 422
-    assert act(client, key, "resolve", "Resurfaced and patched the street", [photo(client)]).json()["status"] == "AdminVerified"
+    url = f"/api/complaints/{key}"
+    duplicate = photo(client)
+    assert not client.post(f"{url}/repair-check/{duplicate}").json()["passed"]
+    def repaired():
+        return client.post("/api/media", files={"file": ("fixed.png", fixture_image(True), "image/png")}).json()["id"]
+
+    image = repaired()
+    assert act(client, key, "resolve", "Patched", [image]).status_code == 409
+    verdict = "inconclusive"
+    async def compare(before, after):
+        return dict(comparison=verdict, confidence=.9, observations=["Checked"], limitations=[])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(providers, "compare", compare)
+        assert not client.post(f"{url}/repair-check/{image}").json()["passed"]
+        assert act(client, key, "resolve", "Patched", [image]).status_code == 409
+        verdict = "resolved"
+        assert client.post(f"{url}/repair-check/{image}").json()["passed"]
+        again = repaired()
+        assert act(client, key, "resolve", "Patched", [again]).status_code == 409
+        assert client.post(f"{url}/repair-check/{again}").json()["passed"]
+        assert client.get(url).json()["status"] == "NotResolved"
+    assert act(client, key, "resolve", "Resurfaced and patched the street", [image]).json()["status"] == "AdminVerified"
     assert act(client, key, "confirm").status_code == 403
     login("citizen")
     data = client.get(f"/api/complaints/{key}").json()
@@ -123,7 +145,7 @@ def test_human_resolution_and_dispute(client, login):
     assert act(client, key, "dispute").status_code == 422
     assert act(client, key, "dispute", "The other lane remains damaged.").json()["status"] == "NotResolved"
     login("roads")
-    assert act(client, key, "resolve", "Patched the second lane", [photo(client)]).status_code == 200
+    assert act(client, key, "resolve", "Patched the second lane", [again]).status_code == 200
     login("citizen")
     assert act(client, key, "confirm").json()["status"] == "Completed"
     statuses = [event["status"] for event in client.get(f"/api/complaints/{key}").json()["timeline"]]

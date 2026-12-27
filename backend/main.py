@@ -692,6 +692,15 @@ def act(key: str, payload: Action, request: Request, db: Db, user: Account):
                 bad("This complaint is already awaiting verification or completed.", 409)
             if not note or not any(m.mime.startswith("image/") for m in media):
                 bad("Add a resolution summary and after-photo.", 422)
+            before, _ = comparison_media(db, issue)
+            for image in media:
+                if not image.mime.startswith("image/"):
+                    bad("Choose only photos for repair evidence.", 422)
+                if before:
+                    digest = repair_digest(issue, before, image)
+                    check = db.get(Operation, (user.id, "vlm:" + digest[:32]))
+                    if not check or check.fingerprint != digest or not check.result.get("passed"):
+                        bad("Check each after-photo against the original before submitting.", 409)
             issue.resolution = note
             evidence = attach(db, issue, media, "resolution")
             transition(db, user, issue, "AdminVerified", "The department submitted resolution evidence.", evidence)
@@ -740,6 +749,42 @@ def act(key: str, payload: Action, request: Request, db: Db, user: Account):
         agent.persist_response(db, user, conversation(db, user, True, request.query_params.get("thread", "main")), payload.note if request.url.path == "/api/chat" else action.capitalize(), reply)
     db.add(Operation(user_id=user.id, id=op, fingerprint=digest, result=result))
     db.commit()
+    return result
+
+
+def repair_digest(issue, before, after):
+    return hashlib.sha256(f"repair:{issue.id}:{before.id}:{after.id}".encode()).hexdigest()
+
+
+@app.post("/api/complaints/{key}/repair-check/{media_id}")
+async def repair_check(key: str, media_id: str, db: Db, user: Account):
+    require(user, "admin")
+    issue = get_issue(db, user, key)
+    if issue.status not in {"NotResolved", "WorkInProgress"}:
+        bad("This complaint is no longer open for repair.", 409)
+    after, = media_for(db, user, [media_id], "image/")
+    before, _ = comparison_media(db, issue)
+    if not before:
+        return {"manual": True, "passed": False, "message": "No original photo is available. Review the repair photo yourself."}
+    digest = repair_digest(issue, before, after)
+    receipt = "vlm:" + digest[:32]
+    saved = db.get(Operation, (user.id, receipt))
+    if saved:
+        return saved.result
+    if media_bytes(before) == media_bytes(after):
+        return {"passed": False, "message": "This is the original photo. Choose a new photo of the completed repair."}
+    assessment = await providers.compare(before, after)
+    passed = assessment["comparison"] == "resolved" and assessment["confidence"] >= 0.75
+    reason = next(iter(assessment["observations"] or assessment["limitations"]), "")
+    result = {"passed": passed, "message": reason, "comparison": assessment["comparison"]}
+    if passed:
+        db.add(Operation(user_id=user.id, id=receipt, fingerprint=digest, result=result))
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            if not db.get(Operation, (user.id, receipt)):
+                raise
     return result
 
 

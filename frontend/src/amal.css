@@ -396,3 +396,10 @@
   .mobile-drawer[open] { animation:drawer-in .22s ease-out; }
 }
 @keyframes drawer-in { from { transform:translateX(-100%); } }
+
+.repair-review { display:grid; gap:10px; }
+.repair-review:empty { display:none; }
+.repair-review .notice-box { display:flex; align-items:center; flex-wrap:wrap; gap:12px; }
+.repair-review img { width:112px; height:84px; object-fit:contain; border-radius:8px; }
+.repair-review .notice-box > div { flex:1 1 170px; min-width:0; }
+.resolution,.notice-box { background:var(--pale); border-color:var(--border); color:var(--forest); }
