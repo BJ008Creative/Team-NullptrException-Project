@@ -4,13 +4,13 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Bell, ChartNoAxesColumnIncreasing, CircleCheck, ClipboardList, Clock3, Flag,
-  House, Menu, BellRing, CircleUserRound, Layers3, ListChecks, LogOut, Map, MapPin, MessageSquareText, Plus, Settings, ShieldCheck, Sparkles, UsersRound } from "lucide-react";
+  House, Menu, BellRing, CircleUserRound, Eye, EyeOff, Layers3, ListChecks, LogOut, Map, MapPin, MessageSquareText, Plus, Settings, ShieldCheck, Sparkles, UsersRound } from "lucide-react";
 import { api, categories, date, err, send, statusLabels, type Page, type Account, type Invitation, type Issue, type Notice, type PublicIssue, type Status } from "./api";
 import { Button } from "./components/ui/button";
 import { CategoryIcon, Empty, Fault, IssueRows, Metric, SectionHead, Pager, QueryState } from "./ui";
 import { ChatPage, useChatDraft } from "./chat";
 import { IssueDetail } from "./issues";
-import { SettingsPage } from "./settings";
+import { DeveloperAccess, SettingsPage } from "./settings";
 import "@fontsource/poppins/latin-400.css";
 import "@fontsource/poppins/latin-500.css";
 import "@fontsource/poppins/latin-700.css";
@@ -48,6 +48,7 @@ function Login() {
   const [register, setRegister] = useState(false);
   const [identity, setIdentity] = useState<"citizen" | "admin">("citizen");
   const [email, setEmail] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [password, setPassword] = useState("");
   const [name, setName] = useState("");
   const [error, setError] = useState("");
@@ -63,7 +64,7 @@ function Login() {
     finally {setBusy(false);}
   }
   function switchRole(role: "citizen" | "admin") {
-    setPassword(""); setIdentity(role); setRegister(false); setEmail(current => !current || Object.values(devEmails).includes(current) ? (meta.data?.demo ? devEmails[role] : "") : current); setError("");
+    setPassword(""); setShowPassword(false); setIdentity(role); setRegister(false); setEmail(current => !current || Object.values(devEmails).includes(current) ? (meta.data?.demo ? devEmails[role] : "") : current); setError("");
   }
   return <main className="login-shell">
     <section className="login-cover">
@@ -85,15 +86,26 @@ function Login() {
         <form className="form" onSubmit={e => {e.preventDefault(); void submit();}}>
           {register && <label>Full name<input value={name} onChange={e => setName(e.target.value)} placeholder="Your name" maxLength={100} required autoComplete="name"/></label>}
           <label>Email address<input value={email} type="email" autoComplete="username" onChange={e => setEmail(e.target.value)} placeholder="you@example.com" required/></label>
-          <label>Password<input value={password} type="password" autoComplete={register ? "new-password" : "current-password"}
-            onChange={e => setPassword(e.target.value)} placeholder={register ? "At least 12 characters" : "Enter your password"} minLength={register ? 12 : 1} required/></label>
-          <Fault message={error}/>{!register && error && <p>New to Amal? Choose Create a citizen account below.</p>}
+          <div className="login-password">
+            <label htmlFor="login-password">Password</label>
+            <div className="password-field">
+              <input id="login-password" value={password} type={showPassword ? "text" : "password"}
+                autoComplete={register ? "new-password" : "current-password"} autoCapitalize="none" spellCheck={false}
+                onChange={e => setPassword(e.target.value)} placeholder={register ? "At least 12 characters" : "Enter your password"}
+                minLength={register ? 12 : 1} required/>
+              <button type="button" aria-label={showPassword ? "Hide password" : "Show password"}
+                aria-controls="login-password" onClick={() => setShowPassword(current => !current)}>
+                {showPassword ? <EyeOff size={19}/> : <Eye size={19}/>}
+              </button>
+            </div>
+          </div>
+          <Fault message={error}/>
           <Button type="submit" disabled={busy}>{busy ? "Please wait…" : register ? "Create account" : "Sign in"}<ArrowRight size={18}/></Button>
         </form>
         {identity === "citizen" && <div className="login-register">{register ? "Already have an account?" : "New to Amal?"}
-          <button className="text-link" onClick={() => {setPassword(""); setRegister(!register); setEmail(""); setError("");}}>{register ? "Sign in" : "Create a citizen account"}</button></div>}
+          <button className="text-link" onClick={() => {setPassword(""); setShowPassword(false); setRegister(!register); setError("");}}>{register ? "Sign in" : "Create a citizen account"}</button></div>}
         {meta.data?.demo && !register && <div className="demo-help"><strong>Try a synthetic account</strong><p>Use the password supplied during demo setup.</p>
-          <div>{Object.entries(devEmails).map(([label, account]) => <button key={label} onClick={() => {setPassword(""); setEmail(account); setIdentity(label === "admin" ? "admin" : "citizen");}}>{label}</button>)}</div></div>}
+          <div>{Object.entries(devEmails).map(([label, account]) => <button key={label} onClick={() => {setPassword(""); setShowPassword(false); setEmail(account); setIdentity(label === "admin" ? "admin" : "citizen");}}>{label}</button>)}</div></div>}
       </div>
     </section>
   </main>;
@@ -129,7 +141,7 @@ function Shell({user}: {user: Account}) {
       <Link className="amal-brand" to={home(user.role)}><span/>Amal</Link>
       {toggle}
       <nav aria-label="Workspace navigation">{nav.map(({path, text, icon: Icon}) =>
-        <NavLink className={({isActive}) => isActive || (!admin && path === "complaints" && /\/(map|verification)$/.test(location.pathname)) ? "active" : ""} title={text} aria-label={text} to={`${prefix}/${path}`} key={path}><Icon size={19}/><span>{text}</span></NavLink>)}
+        <NavLink className={({isActive}) => isActive ? "active" : ""} title={text} aria-label={text} to={`${prefix}/${path}`} key={path}><Icon size={19}/><span>{text}</span></NavLink>)}
         {admin && user.developer && <NavLink aria-label="Developer Tools" to={`${prefix}/developer-settings`}><Settings size={19}/><span>Developer Tools</span></NavLink>}
       </nav>
       <div className="amal-account">
@@ -175,9 +187,10 @@ function ResidentSettings({user}: {user: Account}) {
   return <section className="amal-settings">
     <h1>Settings</h1>
     {user.role === "citizen" && <details>
-      <summary>Community preference options</summary>
+      <summary>Community preferences</summary>
+      <CommunityPreferences/>
       <div className="settings-links">
-        <Link to="/citizen/verification">Community preferences and verification</Link>
+        <Link to="/citizen/verification">Verification status</Link>
         <Link to="/citizen/map">Issue map</Link>
         <Link to="/citizen/chat?history=1">Resume conversation</Link>
         <label>Voice language <select defaultValue={localStorage.getItem("amal-language") || ""}
@@ -187,8 +200,9 @@ function ResidentSettings({user}: {user: Account}) {
         </select></label>
       </div>
     </details>}
+    <details><summary>Developer Tools</summary><DeveloperAccess/></details>
     {user.role === "admin" && user.developer && <details open>
-      <summary>Developer Tools</summary><SettingsPage embedded/>
+      <summary>Platform settings</summary><SettingsPage embedded/>
     </details>}
   </section>;
 }
@@ -324,14 +338,9 @@ function Notifications({user, rows, unread, page, total, change}: {user: Account
   </>;
 }
 
-function VerificationPage({user}: {user: Account}) {
+function CommunityPreferences() {
   const client = useQueryClient();
-  const isAdmin = user.role === "admin";
-  const inbox = useQuery({queryKey: ["verification"], queryFn: () => api<Invitation[]>("/verification")});
-  const [page, setPage] = useState(1);
-  const issues = useQuery({queryKey: ["issues", "verification", page],
-    queryFn: () => api<Page<Issue>>(`/complaints?status=AdminVerified&page=${page}`)});
-  const prefs = useQuery({queryKey: ["preferences"], queryFn: () => api<{verify: boolean; nearby: boolean; lat: number; lng: number} | null>("/preferences"), enabled: !isAdmin});
+  const prefs = useQuery({queryKey: ["preferences"], queryFn: () => api<{verify: boolean; nearby: boolean; lat: number; lng: number} | null>("/preferences")});
   const [verify, setVerify] = useState(false);
   const [nearby, setNearby] = useState(false);
   const [lat, setLat] = useState("");
@@ -341,6 +350,37 @@ function VerificationPage({user}: {user: Account}) {
   useEffect(() => {if (prefs.data) {
     setVerify(prefs.data.verify); setNearby(prefs.data.nearby); setLat(String(prefs.data.lat)); setLng(String(prefs.data.lng));
   }}, [prefs.data]);
+  return <section className="panel">
+        <QueryState query={prefs}/>
+        {!prefs.isPending && !prefs.error && <form className="form panel-body" onChange={() => setSaved(false)} onSubmit={async e => {
+          e.preventDefault(); setProblem(""); setSaved(false);
+          try {
+            if ((verify || nearby) && (!lat || !lng)) return setProblem("Use approximate location before saving.");
+            await send("/preferences", verify || nearby ? {verify, nearby, lat: +lat, lng: +lng} : {verify, nearby}, "PUT");
+            if (!verify && !nearby) {setLat(""); setLng("");}
+            await client.invalidateQueries({queryKey: ["preferences"]});
+            setSaved(true);
+          }
+          catch (error) {setProblem(err(error));}
+        }}>
+          <label className="check"><input type="checkbox" checked={verify} onChange={e => setVerify(e.target.checked)}/>Invite me to verify nearby repairs</label>
+          <label className="check"><input type="checkbox" checked={nearby} onChange={e => setNearby(e.target.checked)}/>Notify me of nearby high-priority issues</label>
+          {verify || nearby ? <><p>{lat && lng ? "Approximate location set." : "Share your approximate location to find nearby issues."}</p>
+          <Button variant="outline" type="button" onClick={() => {
+            if (!navigator.geolocation) return setProblem("Location access is unavailable in this browser.");
+            navigator.geolocation.getCurrentPosition(result => {setProblem(""); setSaved(false); setLat(result.coords.latitude.toFixed(2)); setLng(result.coords.longitude.toFixed(2));},
+              failure => setProblem(failure.message), {timeout: 12000});
+          }}><MapPin size={16}/>Use approximate location</Button></> : <p>Saving with both options off removes your saved location.</p>}
+          <Fault message={problem}/><Button>Save preferences</Button>{saved && <span className="text-success">Preferences saved</span>}
+        </form>}</section>;
+}
+
+function VerificationPage({user}: {user: Account}) {
+  const isAdmin = user.role === "admin";
+  const inbox = useQuery({queryKey: ["verification"], queryFn: () => api<Invitation[]>("/verification")});
+  const [page, setPage] = useState(1);
+  const issues = useQuery({queryKey: ["issues", "verification", page],
+    queryFn: () => api<Page<Issue>>(`/complaints?status=AdminVerified&page=${page}`)});
   const pending = issues.data?.items || [];
   const navigate = useNavigate();
   return <>
@@ -358,29 +398,7 @@ function VerificationPage({user}: {user: Account}) {
               {!isAdmin && row.state === "pending" && <Button asChild variant="outline"><Link to={`/citizen/chat?verify=${row.id}`}>Respond in chat</Link></Button>}</div>)}</div>}
         </section>
       </div>
-      {!isAdmin && <section className="panel"><SectionHead title="Community preferences"/>
-        <QueryState query={prefs}/>
-        {!prefs.isPending && !prefs.error && <form className="form panel-body" onChange={() => setSaved(false)} onSubmit={async e => {
-          e.preventDefault(); setProblem(""); setSaved(false);
-          try {
-            await send("/preferences", verify || nearby ? {verify, nearby, lat: +lat, lng: +lng} : {verify, nearby}, "PUT");
-            if (!verify && !nearby) {setLat(""); setLng("");}
-            await client.invalidateQueries({queryKey: ["preferences"]});
-            setSaved(true);
-          }
-          catch (error) {setProblem(err(error));}
-        }}>
-          <label className="check"><input type="checkbox" checked={verify} onChange={e => setVerify(e.target.checked)}/>Invite me to verify nearby repairs</label>
-          <label className="check"><input type="checkbox" checked={nearby} onChange={e => setNearby(e.target.checked)}/>Notify me of nearby high-priority issues</label>
-          {verify || nearby ? <><div className="two-fields"><label>Approximate latitude<input required type="number" step=".01" min="-90" max="90" value={lat} onChange={e => setLat(e.target.value)}/></label>
-            <label>Approximate longitude<input required type="number" step=".01" min="-180" max="180" value={lng} onChange={e => setLng(e.target.value)}/></label></div>
-          <Button variant="outline" type="button" onClick={() => {
-            if (!navigator.geolocation) return setProblem("Location access is unavailable in this browser.");
-            navigator.geolocation.getCurrentPosition(result => {setSaved(false); setLat(result.coords.latitude.toFixed(2)); setLng(result.coords.longitude.toFixed(2));},
-              failure => setProblem(failure.message), {timeout: 12000});
-          }}><MapPin size={16}/>Use approximate location</Button></> : <p>Saving with both options off removes your stored coordinates.</p>}
-          <Fault message={problem}/><Button>Save preferences</Button>{saved && <span className="text-success">Preferences saved</span>}
-        </form>}</section>}
+
     </div>
   </>;
 }
