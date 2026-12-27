@@ -125,6 +125,18 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
         <figure key={item.id}>{item.mime.startsWith("image/") ?
           <a href={`/api/media/${item.media_id}`} target="_blank" rel="noreferrer"><img src={`/api/media/${item.media_id}`} alt={item.name}/></a> :
           <audio controls src={`/api/media/${item.media_id}`}/>}<figcaption>{item.kind.replace("_", " ")} · {item.name}</figcaption></figure>)}</div></>}
+      {admin && row.unchecked_repair && <div className="notice-box">
+        <strong>Repair photos were submitted without a passing photo check.</strong>
+        <p>If the photos do not match, reopen the complaint for new evidence. This will notify the reporter.</p>
+        <Button type="button" disabled={busy} onClick={async () => {
+          setBusy(true); setError("");
+          try {
+            await send(`/complaints/${id}/return-repair/${row.unchecked_repair}`, {});
+            setComparison(undefined);
+            await client.invalidateQueries();
+          } catch (failure) {setError(err(failure));} finally {setBusy(false);}
+        }}>Reopen for new evidence</Button>
+      </div>}
       {row.resolution && <Button variant="outline" disabled={busy} onClick={async () => {
         setBusy(true); setError("");
         try {setComparison(await api<Comparison>(`/complaints/${id}/comparison`));}

@@ -8,7 +8,7 @@ export type Issue = {
 };
 export type Media = {id: string; name: string; mime: string};
 export type Pin = {lat: number; lng: number};
-export type Detail = Issue & {can_publish_pin: boolean; map_public: boolean;evidence: {id: string; media_id: string; kind: string; name: string; mime: string}[];
+export type Detail = Issue & {unchecked_repair?: number; can_publish_pin: boolean; map_public: boolean;evidence: {id: string; media_id: string; kind: string; name: string; mime: string}[];
   timeline: {status: Status; previous: Status | null; reason: string; at: string}[]};
 export type PublicIssue = Pick<Issue, "id" | "category" | "status"> & {lat: number; lng: number};
 export type Page<T> = {items: T[]; total: number};

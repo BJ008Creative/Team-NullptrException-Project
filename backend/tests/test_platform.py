@@ -108,6 +108,30 @@ def test_approval_duplicate_priority_and_notification(client, login):
     assert any(row["id"] == issue and "location" not in row for row in client.get("/api/public").json())
 
 
+def test_return_unchecked_repair(client, login):
+    from backend.db import Complaint
+    login("citizen")
+    key = report(client, {"label": "Mock Street"}, with_image=True)
+    login("roads")
+    image = photo(client)
+    with Session.begin() as db:
+        issue = db.get(Complaint, key)
+        admin = db.get(User, db.get(Media, image).owner_id)
+        issue.resolution = "Legacy summary"
+        refs = services.attach(db, issue, [db.get(Media, image)], "resolution")
+        services.transition(db, admin, issue, "AdminVerified", "Legacy submission", refs)
+    url = f"/api/complaints/{key}"
+    event = client.get(url).json()["unchecked_repair"]
+    path = f"{url}/return-repair/{event}"
+    login("citizen")
+    assert client.post(path).status_code == 403
+    login("roads")
+    assert client.post(path).json()["status"] == "NotResolved"
+    assert client.post(path).status_code == 409
+    detail = client.get(url).json()
+    assert not detail["resolution"] and len(detail["evidence"]) == 2
+
+
 def test_human_resolution_and_dispute(client, login, monkeypatch):
     login("citizen")
     key = report(client, {"label": "Synthetic Willow Intersection", "lat": None, "lng": None}, with_image=True)
@@ -136,6 +160,7 @@ def test_human_resolution_and_dispute(client, login, monkeypatch):
         assert client.post(f"{url}/repair-check/{again}").json()["passed"]
         assert client.get(url).json()["status"] == "NotResolved"
     assert act(client, key, "resolve", "Resurfaced and patched the street", [image]).json()["status"] == "AdminVerified"
+    assert "unchecked_repair" not in client.get(url).json()
     assert act(client, key, "confirm").status_code == 403
     login("citizen")
     data = client.get(f"/api/complaints/{key}").json()

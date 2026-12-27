@@ -265,7 +265,13 @@ def complaint_summary(db: Db, user: Account):
 
 @app.get("/api/complaints/{key}")
 def view_issue(key: str, db: Db, user: Account):
-    return details(db, user, get_issue(db, user, key))
+    issue = get_issue(db, user, key)
+    result = details(db, user, issue)
+    if user.role == "admin":
+        event = unchecked_repair(db, issue)
+        if event:
+            result["unchecked_repair"] = event.id
+    return result
 
 
 @app.put("/api/complaints/{key}/public-pin")
@@ -754,6 +760,46 @@ def act(key: str, payload: Action, request: Request, db: Db, user: Account):
 
 def repair_digest(issue, before, after):
     return hashlib.sha256(f"repair:{issue.id}:{before.id}:{after.id}".encode()).hexdigest()
+
+
+def unchecked_repair(db, issue):
+    if issue.status != "AdminVerified":
+        return None
+    event = resolution_event(db, issue)
+    if not event or event.previous not in {"NotResolved", "WorkInProgress"}:
+        return None
+    before, after = comparison_media(db, issue)
+    if not before or not after or not event.actor_id:
+        return None
+    for ref in event.evidence_ids:
+        evidence = db.get(Evidence, ref)
+        if not evidence or evidence.kind != "resolution":
+            continue
+        photo = db.get(Media, evidence.media_id)
+        if not photo.mime.startswith("image/"):
+            continue
+        digest = repair_digest(issue, before, photo)
+        saved = db.get(Operation, (event.actor_id, "vlm:" + digest[:32]))
+        if not saved or saved.fingerprint != digest or not saved.result.get("passed"):
+            return event
+    return None
+
+
+@app.post("/api/complaints/{key}/return-repair/{event_id}")
+def return_repair(key: str, event_id: int, db: Db, user: Account):
+    require(user, "admin")
+    issue = get_issue(db, user, key, True)
+    event = unchecked_repair(db, issue)
+    if not event or event.id != event_id:
+        bad("This repair is no longer eligible for return. Refresh the complaint.", 409)
+    approval.resume(db, "resolution", str(event.id), "dispute")
+    audit(db, user, "unchecked_repair_returned", issue.id, event_id=event.id,
+          summary=issue.resolution, evidence=event.evidence_ids)
+    issue.resolution = None
+    transition(db, user, issue, event.previous,
+               "The department reopened this complaint because the repair photos did not have a verified match.")
+    db.commit()
+    return {"status": issue.status}
 
 
 @app.post("/api/complaints/{key}/repair-check/{media_id}")
