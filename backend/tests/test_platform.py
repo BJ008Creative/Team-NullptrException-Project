@@ -733,6 +733,7 @@ def test_admin_invitation_is_single_use_and_department_scoped(client, monkeypatc
     route = "/api/auth/register-admin"
     assert client.post(route, json=data).status_code == 422
     assert client.post(route, json=dict(data, invitation="wrong")).status_code == 403
+    assert client.post(route, json=dict(data, invitation=code, department="sanitation")).status_code == 403
     assert client.post(route, json=dict(data, invitation=code, developer=True)).status_code == 422
     result = client.post(route, json=dict(data, invitation=code))
     assert result.status_code == 201

@@ -24,6 +24,7 @@ class Register(Login):
 
 class AdminRegister(Register):
     invitation: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)]
+    department: Annotated[str | None, StringConstraints(pattern=r"^(roads|sanitation|drainage|lighting|parks)$")] = None
 
 
 class Place(Input):

@@ -191,6 +191,8 @@ def register_admin(payload: AdminRegister, request: Request, response: Response,
     department = json.loads(os.getenv("ADMIN_INVITE_HASHES") or "{}").get(digest)
     if department not in DEPARTMENTS or db.get(AdminInviteUse, digest):
         bad("This invite code is invalid or has already been used.", 403)
+    if payload.department and payload.department != department:
+        bad("The selected department does not match this invite code.", 403)
     user = User(name=payload.name, email=payload.email.lower(), password=passwords.hash(payload.password),
                 role="admin", developer=False)
     db.add(user)
