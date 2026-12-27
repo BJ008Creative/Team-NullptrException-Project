@@ -47,11 +47,11 @@
 .resident .bubble { background:var(--pale); border-radius:calc(18 * var(--unit)); padding:.85em .95em; font-size:calc(12.4 * var(--unit)); line-height:1.43; }
 .resident .intro .bubble { width:calc(224 * var(--unit)); min-height:calc(61 * var(--unit)); padding-top:calc(12 * var(--unit)); }
 .resident .user .bubble { background:var(--forest); color:white; }
-.resident .composer { grid-template-columns:minmax(0,1fr) auto; align-items:start; padding:calc(8 * var(--unit)) 2.2%; background:var(--pale); border:1px solid #88af50; border-radius:calc(19 * var(--unit)); width:83.8%; max-width:none; margin:0 5.9% calc(25 * var(--unit)) auto; min-height:calc(71 * var(--unit)); }
+.resident .composer { grid-template-columns:minmax(0,1fr) auto; align-items:start; padding:12px 16px; background:var(--pale); border:1px solid #88af50; border-radius:calc(19 * var(--unit)); width:83.8%; max-width:none; margin:0 5.9% calc(25 * var(--unit)) auto; min-height:0; }
 .resident .composer > :not(textarea,.composer-actions) { grid-column:1/-1; }
 .resident .composer > .attachments { grid-column:1; }
 .resident .composer > .composer-actions { grid-column:2; grid-row:1; }
-.resident .composer textarea { font:500 calc(16 * var(--unit))/1.4 Poppins,sans-serif; padding:4px; background:none; resize:none; }
+.resident .composer textarea { font:500 calc(16 * var(--unit))/1.4 Poppins,sans-serif; padding:4px; min-height:36px; background:none; resize:none; }
 .resident .composer textarea::placeholder { color:#91c844; opacity:1; }
 .resident .composer-actions { gap:3px; }
 .resident .composer-actions button { border:0; border-radius:50%; width:calc(30 * var(--unit)); height:calc(30 * var(--unit)); min-height:0; padding:0; background:var(--forest); color:white; justify-content:center; opacity:1; }
@@ -156,7 +156,7 @@
   .shell.collapsed .topbar .sidebar-toggle { display:none; }
 }
 
-.resident .composer { position:relative; row-gap:10px; }
+.resident .composer { position:relative; row-gap:8px; }
 .resident .composer .fault {
   padding:12px 16px; margin:5px 3px 2px; line-height:1.55;
   border-radius:13px; font-size:.9rem; overflow-wrap:anywhere;
@@ -226,7 +226,8 @@
 .composer > small { color:var(--forest); font-size:.82rem; overflow-wrap:anywhere; }
 .composer [aria-invalid=true] { color:#8f1836; }
 .voice-card small { display:block; color:#42592e; margin:5px 0; }
-.composer .attachments span { background:white; color:var(--forest); }
+.composer .attachments span { background:var(--forest); color:white; padding:5px 10px; border-radius:999px; font-size:.76rem; font-weight:500; gap:6px; }
+.composer .attachments span button { color:inherit; }
 .panel-body[role=alert],.upload-errors { background:#bd2626; color:white; border:0; border-radius:12px; padding:12px 14px; overflow-wrap:anywhere; }
 .pager,.related-links,.upload-errors { display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
 .pager { justify-content:center; padding:14px; font-size:.85rem; }
