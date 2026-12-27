@@ -2,18 +2,21 @@ import asyncio
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TypedDict
+from uuid import NAMESPACE_URL, uuid5
 
 from fastapi import HTTPException
 from langgraph.graph import END, START, StateGraph
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from . import approval, providers
-from .db import ChatThread, Complaint, Content, Draft, Policy, now
-from .schemas import Chat
+from .db import ChatThread, Complaint, Content, Draft, Media, Notification, Policy, Preference, Verification, now
+from .map_region import in_south_india
+from .schemas import Action, Chat, CommunityResponse
 from .services import (
-    DEPARTMENTS, config, cross_department, get_issue, issue_json, media_for, provenance,
-    query_queue, tokens,
+    DEPARTMENTS, can_publish_pin, config, cross_department, details, get_issue, issue_json, media_for,
+    provenance, query_queue, tokens,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -100,6 +103,8 @@ class State(TypedDict, total=False):
     calls: list
     iterations: int
     work_area: str
+    tool_items: list
+    pending_repair: dict | None
 
 
 def definition(name, summary, fields=None, required=()):
@@ -107,6 +112,106 @@ def definition(name, summary, fields=None, required=()):
         "type": "object", "properties": {field: {"type": "string"} for field in (fields or ())},
         "required": list(required), "additionalProperties": False,
     }}}
+
+
+def tool_def(name, summary, properties=None, required=()):
+    return {"type": "function", "function": {"name": name, "description": summary, "parameters": {
+        "type": "object", "properties": dict(properties or {}),
+        "required": list(required), "additionalProperties": False,
+    }}}
+
+
+ALL_TOOLS = [
+    tool_def("get_complaint", "Read a permitted complaint by ID, including status, priority, resolution, evidence metadata, and timeline.",
+             {"id": {"type": "string", "description": "Complaint ID (e.g. CV-1234ABCD)."}}, ("id",)),
+    tool_def("get_queue", "List permitted complaints with optional filtering by status, category, area, sort, days, or limit.",
+             {"status": {"type": "string", "enum": ["NotResolved", "WorkInProgress", "AdminVerified", "Completed"]},
+              "category": {"type": "string", "enum": list(DEPARTMENTS)},
+              "area": {"type": "string", "description": "Filter by street or location substring."},
+              "sort": {"type": "string", "enum": ["priority", "recent"]},
+              "days": {"type": "integer", "minimum": 0, "maximum": 365},
+              "limit": {"type": "integer", "minimum": 1, "maximum": 25}}),
+    tool_def("find_cross_department_work", "[Admin only] Find ongoing WorkInProgress items by other departments in a specific street or area.",
+             {"area": {"type": "string", "description": "Specific street or area (3-100 chars)."},
+              "category": {"type": "string", "enum": list(DEPARTMENTS)}}, ("area",)),
+    tool_def("get_complaint_summary", "Get aggregate complaint counts by status, high priority, and overdue SLA within the user's scope."),
+    tool_def("get_public_issues", "List approximate public map pins for public complaints without exposing private details.",
+             {"focus": {"type": "string", "description": "Optional complaint ID to prioritize."}}),
+    tool_def("search_policies", "Search JanSetu prototype policy excerpts by question or topic.",
+             {"query": {"type": "string"}}, ("query",)),
+    tool_def("get_notifications", "List the current user's recent in-app notifications.",
+             {"limit": {"type": "integer", "minimum": 1, "maximum": 25},
+              "unread_only": {"type": "boolean"}}),
+    tool_def("get_verifications", "List community verification invitations (own for citizens, scoped department complaints for admins)."),
+    tool_def("get_preferences", "[Citizen only] Read nearby notification and community verification opt-in preferences."),
+    tool_def("list_attached_media", "List media attachments available in the current message or pending repair context."),
+    tool_def("compare_repair_images", "Compare a complaint's before and after photos using vision AI (read-only; always requires human review).",
+             {"complaint_id": {"type": "string"}}, ("complaint_id",)),
+    tool_def("verify_repair_images", "[Admin only] Verify an after-photo against a complaint's original photo and record the verification receipt required before submit_resolution.",
+             {"complaint_id": {"type": "string"},
+              "media_id": {"type": "string", "description": "32-char hex media ID of the admin's after-photo."}},
+             ("complaint_id", "media_id")),
+    tool_def("start_work", "[Admin only] Transition a NotResolved complaint in the admin's department to WorkInProgress.",
+             {"complaint_id": {"type": "string"}}, ("complaint_id",)),
+    tool_def("submit_resolution", "[Admin only] Submit verified repair evidence for reporter/community verification (AdminVerified). Never closes to Completed. Set confirmed=true only after explicit admin confirmation.",
+             {"complaint_id": {"type": "string"},
+              "note": {"type": "string", "description": "Summary of the completed repair."},
+              "media_ids": {"type": "array", "items": {"type": "string"}, "description": "Verified after-photo media IDs."},
+              "confirmed": {"type": "boolean", "description": "True only when the admin explicitly confirmed submission."}},
+             ("complaint_id", "note", "media_ids")),
+    tool_def("escalate_complaint", "[Admin only] Escalate priority (+10, max 100) on an active complaint with a reason.",
+             {"complaint_id": {"type": "string"},
+              "reason": {"type": "string"}}, ("complaint_id", "reason")),
+    tool_def("return_unchecked_repair", "[Admin only] Reopen a legacy AdminVerified repair whose photos lack a verified VLM match.",
+             {"complaint_id": {"type": "string"},
+              "event_id": {"type": "integer", "description": "Optional timeline event ID of the unchecked repair."}},
+             ("complaint_id",)),
+    tool_def("add_follow_up_evidence", "[Citizen only] Attach follow-up evidence media to a complaint reported by the citizen.",
+             {"complaint_id": {"type": "string"},
+              "media_ids": {"type": "array", "items": {"type": "string"}},
+              "note": {"type": "string"}}, ("complaint_id", "media_ids")),
+    tool_def("confirm_repair", "[Citizen only] Confirm an AdminVerified repair to mark it Completed. Set confirmed=true only after explicit citizen confirmation.",
+             {"complaint_id": {"type": "string"},
+              "note": {"type": "string"},
+              "confirmed": {"type": "boolean"}}, ("complaint_id",)),
+    tool_def("dispute_repair", "[Citizen only] Dispute an AdminVerified repair to reopen it as NotResolved.",
+             {"complaint_id": {"type": "string"},
+              "reason": {"type": "string"},
+              "media_ids": {"type": "array", "items": {"type": "string"}},
+              "confirmed": {"type": "boolean"}}, ("complaint_id", "reason")),
+    tool_def("request_community_verification", "[Citizen only] Invite nearby opted-in community verifiers to review an AdminVerified repair.",
+             {"complaint_id": {"type": "string"}}, ("complaint_id",)),
+    tool_def("submit_community_verification", "[Citizen only] Submit an invited community verifier's observation and photo.",
+             {"invitation_id": {"type": "string"},
+              "outcome": {"type": "string", "enum": ["fixed", "unresolved"]},
+              "feedback": {"type": "string"},
+              "media_ids": {"type": "array", "items": {"type": "string"}},
+              "confirmed": {"type": "boolean"}},
+             ("invitation_id", "outcome", "feedback", "media_ids")),
+    tool_def("publish_public_pin", "[Citizen only] Publish or update an approximate public map pin (South India bounds) for a complaint where the user is the original reporter.",
+             {"complaint_id": {"type": "string"},
+              "lat": {"type": "number", "minimum": -90, "maximum": 90},
+              "lng": {"type": "number", "minimum": -180, "maximum": 180}},
+             ("complaint_id", "lat", "lng")),
+    tool_def("mark_notifications_read", "Mark all unread in-app notifications for the current user as read."),
+]
+
+CONFIRM_WORDS = re.compile(
+    r"\b(?:yes|yeah|yep|sure|ok(?:ay)?|confirm|approved?|submit|go ahead|proceed|do it|please submit|send it|हाँ|हां|जमा कर दो|सबमिट करो|জমা দিন)\b",
+    re.I,
+)
+
+
+def _tool_request(request, call_id, user_id):
+    if request is None:
+        return None
+    key = str(uuid5(NAMESPACE_URL, f"jansetu-tool:{user_id}:{call_id}"))
+    return SimpleNamespace(
+        url=request.url,
+        headers={"Idempotency-Key": key},
+        query_params=getattr(request, "query_params", {}),
+        is_tool_call=True,
+    )
 
 
 # Generic descriptions don't identify a place a repair crew can find.
@@ -155,8 +260,9 @@ def named_place(text, *, follow_up=False):
     return None
 
 
-def create_graph(db, user, conversation):
+def create_graph(db, user, conversation, tool_handlers=None):
     settings = config(db)
+    handlers = tool_handlers or {}
 
     async def preprocess(state):
         request = state["request"]
@@ -350,28 +456,40 @@ def create_graph(db, user, conversation):
         passages = retrieve(db, state["text"]) if intent == "general_question" else []
         role_file = "admin" if user.role == "admin" else "citizen"
         prompt = (ROOT / "prompts/shared_rules.txt").read_text() + (ROOT / f"prompts/{role_file}_system_prompt.txt").read_text()
-        prompt += "\nReply in the language of the latest user message. Use only English or an Indian language. Use English when unclear. Keep replies brief and plain, without Markdown. Users can approve a preview with a natural reply like yes or approve or reply fixed, still broken, or request community verification with a complaint ID. Never direct them to buttons or request coordinates. Do not claim the submission service is down or promise a later alert without a tool result. Routing: " + json.dumps(state["decision"])
+        prompt += "\nReply in the language of the latest user message. Use only English or an Indian language. Use English when unclear. Keep replies brief and plain, without Markdown. Users can approve a preview with a natural reply like yes or approve or reply fixed, still broken, or request community verification with a complaint ID. Never direct them to buttons or request coordinates. Do not claim the submission service is down or promise a later alert without a tool result. Administrators can NEVER close a complaint directly to Completed; final closure always requires citizen or authorised community verification. Always verify repair photos with verify_repair_images and ask for explicit confirmation before calling submit_resolution, confirm_repair, dispute_repair, or submit_community_verification with confirmed=true. Enforce role limits using tool results; never claim a restricted action succeeded. Routing: " + json.dumps(state["decision"])
         if intent == "cross_department_query":
             prompt += "\nAsk for a street or area if it is missing. Otherwise look up ongoing work with the tool before answering."
         if state.get("work_area"):
             prompt += "\nThe latest user message supplies the area you asked for. Use it in find_cross_department_work."
         if passages:
             prompt += "\nPrototype policy excerpts: " + json.dumps(passages)
+        attached = [{"id": m.id, "name": m.name, "mime": m.mime} for m in state.get("assets", [])]
+        if attached:
+            prompt += "\nCurrent attached media: " + json.dumps(attached)
         recent = [] if state["request"].restart else conversation.messages[-10:]
         start = max((i for i, message in enumerate(recent) if message.get("restart")), default=0)
+        last_assistant = next((m for m in reversed(recent[start:]) if m.get("role") == "assistant"), {})
+        if last_assistant.get("items"):
+            prompt += "\nRecently referenced complaints: " + json.dumps(last_assistant["items"][:6])
+        if last_assistant.get("repair"):
+            prompt += "\nPending repair draft: " + json.dumps(last_assistant["repair"])
         history = [{"role": m["role"], "content": m["text"]} for m in recent[start:]]
         return {"messages": [{"role": "system", "content": prompt}, *history,
-                             {"role": "user", "content": state["text"]}], "context": passages, "iterations": 0}
+                             {"role": "user", "content": state["text"]}], "context": passages, "iterations": 0,
+                "tool_items": [], "pending_repair": None}
 
     def available(state):
         intent = state["decision"]["intent"]
-        if intent == "cross_department_query" and user.role == "admin":
-            return [definition("find_cross_department_work", "Find ongoing work in a specific street or area.",
-                               ("area", "category"), ("area",))]
-        if intent.startswith("complaint_"):
-            return [definition("get_complaint", "Read a permitted complaint by ID.", ("id",), ("id",)),
-                    definition("get_queue", "List the most relevant permitted complaints.")]
-        return []
+        by_name = {tool["function"]["name"]: tool for tool in ALL_TOOLS}
+        if intent == "cross_department_query":
+            preferred = ["find_cross_department_work"]
+        elif intent.startswith("complaint_"):
+            preferred = ["get_complaint", "get_queue"]
+        else:
+            preferred = []
+        ordered = [by_name[name] for name in preferred if name in by_name]
+        ordered.extend(tool for tool in ALL_TOOLS if tool["function"]["name"] not in preferred)
+        return ordered
 
     async def planner(state):
         tools = available(state)
@@ -382,7 +500,8 @@ def create_graph(db, user, conversation):
         if intent == "general_question" and not state["context"] and not providers.configured(db, "conversation"):
             return {"calls": [], "result": {"text": "The prototype policy does not cover that question."}}
         try:
-            result = await providers.run("planner" if tools else "conversation", messages=state["messages"], tools=tools)
+            cap = "conversation" if intent == "casual_conversation" else "planner"
+            result = await providers.run(cap, messages=state["messages"], tools=tools)
             msg = result.value
             calls = (msg.get("tool_calls") or [])[:3] if tools else []
             if calls:
@@ -391,10 +510,14 @@ def create_graph(db, user, conversation):
             answer = msg.get("content") or "I couldn’t answer that request."
             if providers.pending_reply(msg):
                 raise HTTPException(503, "I couldn't finish that lookup. Please retry or choose another model in Settings.")
-            result = {"text": answer, "sources": state["context"]}
+            response = {"text": answer, "sources": state["context"]}
+            if state.get("tool_items"):
+                response["items"] = state["tool_items"]
+            if state.get("pending_repair"):
+                response["repair"] = state["pending_repair"]
             if intent == "cross_department_query" and not state["iterations"] and not state.get("work_area") and "?" in answer:
-                result["needs"] = "work_area"
-            return {"calls": [], "result": result}
+                response["needs"] = "work_area"
+            return {"calls": [], "result": response}
         except providers.ProviderError as exc:
             if exc.category != "configuration_required":
                 raise HTTPException(503, "The configured conversation providers are temporarily unavailable. Please retry.") from exc
@@ -415,17 +538,16 @@ def create_graph(db, user, conversation):
                 return {"calls": [], "result": {"text": data.get("error") or
                     f'{data["id"]} · {data["title"]} · {data["status"]} · {data["location"]}',
                     "items": [data] if "id" in data else []}}
-            if tools:
+            if intent == "cross_department_query" and user.role == "admin":
+                place = re.search(r"\b(?:in|on|near|at)\s+([^?.!]+)", state["text"], re.I)
+                area = state.get("work_area") or (place[1] if place else "")
+                if not area:
+                    return {"calls": [], "result": {"text": "Which street or area should I check?", "needs": "work_area"}}
+                args = {"area": area, "category": None if state["decision"]["category"] == "unknown" else state["decision"]["category"]}
+                return {"calls": [{"id": "local-lookup", "function": {"name": "find_cross_department_work", "arguments": json.dumps(args)}}]}
+            if intent.startswith("complaint_"):
                 match = ID_PATTERN.search(state["text"])
-                if tools[0]["function"]["name"] == "find_cross_department_work":
-                    place = re.search(r"\b(?:in|on|near|at)\s+([^?.!]+)", state["text"], re.I)
-                    area = state.get("work_area") or (place[1] if place else "")
-                    if not area:
-                        return {"calls": [], "result": {"text": "Which street or area should I check?", "needs": "work_area"}}
-                    args = {"area": area, "category": None if state["decision"]["category"] == "unknown" else state["decision"]["category"]}
-                    name = "find_cross_department_work"
-                else:
-                    name, args = ("get_complaint", {"id": match[0]}) if match else ("get_queue", {})
+                name, args = ("get_complaint", {"id": match[0]}) if match else ("get_queue", {})
                 return {"calls": [{"id": "local-lookup", "function": {"name": name, "arguments": json.dumps(args)}}]}
             if state["context"]:
                 answer = "\n\n".join(f'{p["text"]} [{p["section"]}]' for p in state["context"])
@@ -435,31 +557,325 @@ def create_graph(db, user, conversation):
                 answer = "The conversation provider is unavailable. I can still help with civic reports and prototype policy questions."
             return {"calls": [], "result": {"text": answer, "sources": state["context"]}}
 
-    def execute(state):
+    async def execute(state):
         names = {tool["function"]["name"] for tool in available(state)}
         output = []
+        collected_items = list(state.get("tool_items") or [])
+        pending_repair = state.get("pending_repair")
+        recent = [] if state["request"].restart else conversation.messages[-10:]
+        last_assistant = next((m for m in reversed(recent) if m.get("role") == "assistant"), {})
+        last_repair = last_assistant.get("repair") or {}
+        latest_text = (state.get("original") or state.get("text") or "").strip()
+        user_confirmed = bool(
+            (handlers.get("submit_pattern") and handlers["submit_pattern"].fullmatch(latest_text))
+            or CONFIRM_WORDS.search(latest_text)
+        )
+        req = handlers.get("request")
+
+        def track_item(item):
+            if isinstance(item, dict) and "id" in item and not any(x.get("id") == item["id"] for x in collected_items):
+                collected_items.append(item)
+
+        def require_handler(key):
+            fn = handlers.get(key)
+            if not fn:
+                raise HTTPException(503, f"Tool handler '{key}' is unavailable in this context.")
+            return fn
+
         for item in state["calls"]:
+            call_id = item.get("id", "invalid")
             try:
                 function = item["function"]
-                name, args = function["name"], json.loads(function["arguments"])
+                name = function["name"]
+                args = json.loads(function["arguments"] or "{}")
                 if name not in names or not isinstance(args, dict):
                     raise ValueError("Tool unavailable")
-                if name == "get_complaint" and set(args) == {"id"} and isinstance(args["id"], str):
-                    value = slim(issue_json(db, get_issue(db, user, args["id"])))
-                elif name == "get_queue" and not args:
-                    value = [slim(issue_json(db, issue)) for issue in db.scalars(
-                        query_queue(db, user).order_by(Complaint.priority.desc(), Complaint.created_at).limit(6))]
-                elif name == "find_cross_department_work" and set(args) <= {"area", "category"} and isinstance(args.get("area"), str):
+                if name == "get_complaint":
+                    if not isinstance(args.get("id"), str):
+                        raise ValueError("Invalid id")
+                    issue = get_issue(db, user, args["id"])
+                    if set(args) == {"id"} and state.get("decision", {}).get("intent", "").startswith("complaint_"):
+                        value = slim(issue_json(db, issue))
+                        track_item(value)
+                    else:
+                        detail = details(db, user, issue)
+                        track_item(slim(detail))
+                        value = {
+                            **detail,
+                            "created_at": str(detail["created_at"]),
+                            "updated_at": str(detail["updated_at"]),
+                        }
+                elif name == "get_queue":
+                    query = query_queue(db, user)
+                    if args.get("status"):
+                        query = query.where(Complaint.status == args["status"])
+                    if args.get("category"):
+                        query = query.where(Complaint.category == args["category"])
+                    if args.get("area"):
+                        query = query.where(func.lower(Complaint.location).contains(str(args["area"]).strip().lower(), autoescape=True))
+                    if args.get("days"):
+                        from datetime import timedelta
+                        from .db import Report
+                        since = now() - timedelta(days=int(args["days"]))
+                        if user.role == "citizen":
+                            query = query.where(Complaint.id.in_(select(Report.complaint_id).where(
+                                Report.user_id == user.id, Report.created_at >= since)))
+                        else:
+                            query = query.where(Complaint.created_at >= since)
+                    order = (Complaint.updated_at.desc(),) if args.get("sort") == "recent" else (
+                        Complaint.priority.desc(), Complaint.created_at)
+                    limit = max(1, min(25, int(args.get("limit") or 6)))
+                    value = [slim(issue_json(db, issue)) for issue in db.scalars(query.order_by(*order, Complaint.id).limit(limit))]
+                    for row in value:
+                        track_item(row)
+                elif name == "find_cross_department_work":
+                    if not isinstance(args.get("area"), str):
+                        raise ValueError("Invalid area")
                     value = cross_department(db, user, args["area"], args.get("category"))
+                    for row in value:
+                        track_item(row)
+                elif name == "get_complaint_summary":
+                    scoped = query_queue(db, user).subquery()
+                    columns = scoped.c
+                    counts = db.execute(select(
+                        func.count().label("total"),
+                        func.count().filter(columns.priority >= 65).label("high"),
+                        func.count().filter(columns.sla_flag.is_(True), columns.status.in_(["NotResolved", "WorkInProgress"])).label("overdue"),
+                        *(func.count().filter(columns.status == s).label(s)
+                          for s in ("NotResolved", "WorkInProgress", "AdminVerified", "Completed"))
+                    )).mappings().one()
+                    value = dict(counts)
+                elif name == "get_public_issues":
+                    from .map_region import SOUTH_INDIA_BOUNDS, in_south_india as _in_si
+                    south, west, north, east = SOUTH_INDIA_BOUNDS
+                    focus = str(args.get("focus") or "")
+                    rows = db.scalars(select(Complaint).where(Complaint.public.is_(True),
+                        Complaint.lat.between(south, north), Complaint.lng.between(west, east))
+                        .order_by((Complaint.id == focus).desc(), Complaint.priority.desc()).limit(50))
+                    value = [{"id": r.id, "category": r.category, "status": r.status,
+                              "lat": round(r.lat, 2), "lng": round(r.lng, 2)}
+                             for r in rows if _in_si(r.lat, r.lng)][:25]
+                elif name == "search_policies":
+                    if not isinstance(args.get("query"), str):
+                        raise ValueError("Invalid query")
+                    value = retrieve(db, args["query"])
+                elif name == "get_notifications":
+                    limit = max(1, min(25, int(args.get("limit") or 10)))
+                    query = select(Notification).where(Notification.user_id == user.id)
+                    if args.get("unread_only"):
+                        query = query.where(Notification.read.is_(False))
+                    rows = db.scalars(query.order_by(Notification.created_at.desc(), Notification.id).limit(limit))
+                    value = [{"id": r.id, "message": r.message, "read": r.read, "complaint_id": r.complaint_id,
+                              "at": str(r.created_at)} for r in rows]
+                elif name == "get_verifications":
+                    query = select(Verification)
+                    if user.role == "citizen":
+                        query = query.where(Verification.citizen_id == user.id)
+                    else:
+                        query = query.where(Verification.complaint_id.in_(query_queue(db, user).with_only_columns(Complaint.id)))
+                    value = [{"id": r.id, "complaint_id": r.complaint_id, "state": r.state,
+                              "expires_at": str(r.expires_at), "assessment": r.assessment}
+                             for r in db.scalars(query.order_by(Verification.created_at.desc()).limit(25))]
+                elif name == "get_preferences":
+                    if user.role != "citizen":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    row = db.get(Preference, user.id)
+                    value = {k: getattr(row, k) for k in ("verify", "nearby", "lat", "lng")} if row else {"verify": False, "nearby": False}
+                elif name == "list_attached_media":
+                    current = [{"id": m.id, "name": m.name, "mime": m.mime, "source": "current_message"}
+                               for m in state.get("assets", [])]
+                    draft_photos = [{"id": pid, "source": "pending_repair"}
+                                    for pid in last_repair.get("photos", [])
+                                    if pid not in {x["id"] for x in current}]
+                    value = current + draft_photos
+                elif name == "compare_repair_images":
+                    if not isinstance(args.get("complaint_id"), str):
+                        raise ValueError("Invalid complaint_id")
+                    comp_fn = require_handler("comparison_media")
+                    issue = get_issue(db, user, args["complaint_id"])
+                    before, after = comp_fn(db, issue)
+                    if before and user.role == "citizen" and before.owner_id != user.id:
+                        before = None
+                    value = await providers.compare(before, after)
+                elif name == "verify_repair_images":
+                    if user.role != "admin":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    check_fn = require_handler("check_repair_photo")
+                    cid = str(args["complaint_id"]).upper()
+                    mid = str(args["media_id"])
+                    value = await check_fn(cid, mid, db, user)
+                    if value.get("passed"):
+                        photos = list(dict.fromkeys([*(last_repair.get("photos") if last_repair.get("id") == cid else []), mid]))
+                        pending_repair = {"id": cid, "photos": photos, "summary": value.get("message", ""), "ready": True}
+                    elif not value.get("manual"):
+                        pending_repair = {"id": cid, "photos": [mid]}
+                elif name == "start_work":
+                    if user.role != "admin":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    apply_fn = require_handler("apply_action")
+                    cid = str(args["complaint_id"]).upper()
+                    issue = get_issue(db, user, cid)
+                    if issue.status == "WorkInProgress":
+                        value = {"complaint_id": cid, "status": issue.status, "message": f"{cid} is already in progress."}
+                    elif issue.status != "NotResolved":
+                        value = {"complaint_id": cid, "status": issue.status, "message": f"{cid} is already under review or complete."}
+                    else:
+                        value = apply_fn(cid, Action(action="start", approved=True), _tool_request(req, call_id, user.id), db, user)
+                    track_item(slim(issue_json(db, get_issue(db, user, cid))))
+                elif name == "submit_resolution":
+                    if user.role != "admin":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    apply_fn = require_handler("apply_action")
+                    comp_fn = require_handler("comparison_media")
+                    cid = str(args["complaint_id"]).upper()
+                    note = str(args["note"]).strip()
+                    media_ids = list(args["media_ids"])
+                    issue = get_issue(db, user, cid)
+                    if issue.status not in {"NotResolved", "WorkInProgress"}:
+                        raise HTTPException(409, "This complaint is already awaiting verification or completed.")
+                    if not note or not media_ids:
+                        raise HTTPException(422, "Provide a resolution summary and at least one verified after-photo.")
+                    media = media_for(db, user, media_ids, "image/")
+                    before, _ = comp_fn(db, issue)
+                    if before:
+                        import hashlib
+                        from .db import Operation
+                        for img in media:
+                            digest = hashlib.sha256(f"repair:{issue.id}:{before.id}:{img.id}".encode()).hexdigest()
+                            saved = db.get(Operation, (user.id, "vlm:" + digest[:32]))
+                            if not saved or saved.fingerprint != digest or not saved.result.get("passed"):
+                                raise HTTPException(409, f"Run verify_repair_images for {img.id} on {cid} before submitting.")
+                    if not (args.get("confirmed") is True and user_confirmed):
+                        pending_repair = {"id": cid, "photos": media_ids, "summary": note, "ready": True}
+                        value = {
+                            "status": "confirmation_required",
+                            "complaint_id": cid,
+                            "media_ids": media_ids,
+                            "note": note,
+                            "message": "Evidence is verified. Ask the administrator to confirm before submitting for citizen/community verification. Final closure still requires citizen or community verification.",
+                        }
+                    else:
+                        res = apply_fn(cid, Action(action="resolve", approved=True, note=note, media_ids=media_ids),
+                                       _tool_request(req, call_id, user.id), db, user)
+                        pending_repair = None
+                        value = {**res, "message": "Repair submitted for citizen/community verification. Final closure requires citizen or authorized community verification."}
+                        track_item(slim(issue_json(db, get_issue(db, user, cid))))
+                elif name == "escalate_complaint":
+                    if user.role != "admin":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    apply_fn = require_handler("apply_action")
+                    cid = str(args["complaint_id"]).upper()
+                    value = apply_fn(cid, Action(action="escalate", approved=True, note=str(args["reason"])),
+                                     _tool_request(req, call_id, user.id), db, user)
+                    track_item(slim(issue_json(db, get_issue(db, user, cid))))
+                elif name == "return_unchecked_repair":
+                    if user.role != "admin":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    unchecked_fn = require_handler("unchecked_repair")
+                    from .services import audit as _audit, transition as _transition
+                    cid = str(args["complaint_id"]).upper()
+                    issue = get_issue(db, user, cid, True)
+                    event = unchecked_fn(db, issue)
+                    if not event or (args.get("event_id") is not None and event.id != int(args["event_id"])):
+                        raise HTTPException(409, "This repair is no longer eligible for return.")
+                    approval.resume(db, "resolution", str(event.id), "dispute")
+                    _audit(db, user, "unchecked_repair_returned", issue.id, event_id=event.id,
+                           summary=issue.resolution, evidence=event.evidence_ids)
+                    issue.resolution = None
+                    _transition(db, user, issue, event.previous,
+                                "The department reopened this complaint because the repair photos did not have a verified match.")
+                    value = {"complaint_id": issue.id, "status": issue.status}
+                    track_item(slim(issue_json(db, issue)))
+                elif name == "add_follow_up_evidence":
+                    if user.role != "citizen":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    apply_fn = require_handler("apply_action")
+                    cid = str(args["complaint_id"]).upper()
+                    value = apply_fn(cid, Action(action="evidence", approved=True, media_ids=list(args["media_ids"]),
+                                                 note=str(args.get("note") or "")),
+                                     _tool_request(req, call_id, user.id), db, user)
+                elif name == "confirm_repair":
+                    if user.role != "citizen":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    cid = str(args["complaint_id"]).upper()
+                    issue = get_issue(db, user, cid)
+                    if issue.status != "AdminVerified":
+                        raise HTTPException(409, "This complaint is not awaiting verification.")
+                    if not (args.get("confirmed") is True and user_confirmed):
+                        value = {"status": "confirmation_required", "complaint_id": cid,
+                                 "message": "Ask the citizen to explicitly confirm that the repair is complete before closing this complaint."}
+                    else:
+                        apply_fn = require_handler("apply_action")
+                        value = apply_fn(cid, Action(action="confirm", approved=True, note=str(args.get("note") or "Confirmed in chat.")),
+                                         _tool_request(req, call_id, user.id), db, user)
+                        track_item(slim(issue_json(db, get_issue(db, user, cid))))
+                elif name == "dispute_repair":
+                    if user.role != "citizen":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    cid = str(args["complaint_id"]).upper()
+                    issue = get_issue(db, user, cid)
+                    if issue.status != "AdminVerified":
+                        raise HTTPException(409, "This complaint is not awaiting verification.")
+                    if not (args.get("confirmed") is True and user_confirmed):
+                        value = {"status": "confirmation_required", "complaint_id": cid,
+                                 "message": "Ask the citizen to explicitly confirm reopening this complaint with their dispute reason."}
+                    else:
+                        apply_fn = require_handler("apply_action")
+                        value = apply_fn(cid, Action(action="dispute", approved=True, note=str(args["reason"]),
+                                                     media_ids=list(args.get("media_ids") or [])),
+                                         _tool_request(req, call_id, user.id), db, user)
+                        track_item(slim(issue_json(db, get_issue(db, user, cid))))
+                elif name == "request_community_verification":
+                    if user.role != "citizen":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    apply_fn = require_handler("apply_action")
+                    cid = str(args["complaint_id"]).upper()
+                    value = apply_fn(cid, Action(action="community", approved=True),
+                                     _tool_request(req, call_id, user.id), db, user)
+                elif name == "submit_community_verification":
+                    if user.role != "citizen":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    inv_id = str(args["invitation_id"])
+                    if not (args.get("confirmed") is True and user_confirmed):
+                        value = {"status": "confirmation_required", "invitation_id": inv_id,
+                                 "message": "Ask the verifier to confirm their community verification observation before submitting."}
+                    else:
+                        verify_fn = require_handler("submit_verification")
+                        value = await verify_fn(inv_id, CommunityResponse(
+                            outcome=args["outcome"], feedback=str(args["feedback"]),
+                            media_ids=list(args["media_ids"]), approved=True,
+                        ), _tool_request(req, call_id, user.id), db, user)
+                elif name == "publish_public_pin":
+                    if user.role != "citizen":
+                        raise HTTPException(403, "This action is unavailable for your account.")
+                    from .services import audit as _audit
+                    cid = str(args["complaint_id"]).upper()
+                    lat, lng = float(args["lat"]), float(args["lng"])
+                    issue = get_issue(db, user, cid, write=True)
+                    if not can_publish_pin(db, user, issue):
+                        raise HTTPException(403, "Only the original reporter can publish this map pin.")
+                    if not in_south_india(lat, lng):
+                        raise HTTPException(422, "Select a location inside the South India service area.")
+                    issue.lat, issue.lng, issue.public = lat, lng, True
+                    issue.updated_at = now()
+                    _audit(db, user, "public_pin_updated", issue.id)
+                    value = {"complaint_id": issue.id, "public": True, "lat": lat, "lng": lng}
+                elif name == "mark_notifications_read":
+                    count = 0
+                    for row in db.scalars(select(Notification).where(Notification.user_id == user.id, Notification.read.is_(False))):
+                        row.read = True
+                        count += 1
+                    value = {"marked_read": count}
                 else:
                     raise ValueError("Invalid tool arguments")
             except HTTPException as exc:
                 value = {"error": exc.detail}
             except (ValueError, TypeError, KeyError):
                 value = {"error": "The tool request was invalid."}
-            output.append({"role": "tool", "tool_call_id": item.get("id", "invalid"),
+            output.append({"role": "tool", "tool_call_id": call_id,
                            "content": json.dumps(value, default=str)})
-        return {"messages": [*state["messages"], *output], "iterations": state["iterations"] + 1}
+        return {"messages": [*state["messages"], *output], "iterations": state["iterations"] + 1,
+                "tool_items": collected_items, "pending_repair": pending_repair}
 
     graph = StateGraph(State)
     for func in (preprocess, classify, intake, context, planner, execute):

@@ -618,7 +618,17 @@ async def chat(payload: Chat, request: Request, db: Db, user: Account):
         convo.pending = None
         result = {"text": "Tell me about the new issue whenever you’re ready."}
     else:
-        state = await agent.create_graph(db, user, convo).ainvoke({"request": payload}, {"recursion_limit": 20})
+        tool_handlers = {
+            "request": request,
+            "check_repair_photo": check_repair_photo,
+            "apply_action": apply_action,
+            "submit_verification": submit_verification,
+            "unchecked_repair": unchecked_repair,
+            "comparison_media": comparison_media,
+            "submit_pattern": SUBMIT,
+        }
+        state = await agent.create_graph(db, user, convo, tool_handlers=tool_handlers).ainvoke(
+            {"request": payload}, {"recursion_limit": 20})
         convo.pending = state.get("pending")
         result = state["result"]
     reply = agent.persist_response(db, user, convo, payload.text.strip(), result, payload.media_ids, restart=payload.restart)
@@ -758,7 +768,7 @@ def apply_action(key, payload, request, db, user):
                 request_community(db, user, issue)
     result = {"complaint_id": issue.id, "status": issue.status, "verification_state": issue.verification_state}
     audit(db, user, action, issue.id, **result)
-    if user.role == "citizen":
+    if user.role == "citizen" and not getattr(request, "is_tool_call", False):
         reply = {"text": f"{issue.id} · " + {
             "confirm": "Repair confirmed. The complaint is complete.", "dispute": "Dispute recorded. The issue was reopened.",
             "community": "Nearby opted-in citizens were invited to verify the repair.", "evidence": "Evidence was added."
@@ -926,10 +936,12 @@ async def submit_verification(key: str, payload: CommunityResponse, request: Req
                else "A community verifier reported that the issue remains.", refs)
     audit(db, user, "community_response", issue.id, invitation=key, outcome=payload.outcome, evidence=refs)
     result = {"complaint_id": issue.id, "status": status, "assessment": invitation.assessment}
-    agent.persist_response(db, user, conversation(db, user, True, request.query_params.get("thread", "main")), payload.feedback if request.url.path == "/api/chat" else "Send verification",
-        {"text": f"Your community observation for {issue.id} was recorded."})
+    if not getattr(request, "is_tool_call", False):
+        agent.persist_response(db, user, conversation(db, user, True, request.query_params.get("thread", "main")), payload.feedback if request.url.path == "/api/chat" else "Send verification",
+            {"text": f"Your community observation for {issue.id} was recorded."})
     db.add(Operation(user_id=user.id, id=op, fingerprint=digest, result=result))
-    db.commit()
+    if not getattr(request, "is_tool_call", False):
+        db.commit()
     return result
 
 

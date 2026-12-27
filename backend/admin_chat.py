@@ -72,6 +72,8 @@ async def handle(db, user, convo, payload, request, check, apply, submit):
         return {"text": reply, "items": [slim(issue_json(db, issue))]}
     if not images and not draft and re.search(r"\b(?:not|never|don't|do not|how|why|can i|show|list)\b|\?", text, re.I):
         return None
+    if not images and not draft and not ids and re.search(r"\b(?:all|every|multiple|bulk)\s+(?:\w+\s+)?complaints?\b", text, re.I):
+        return None
     if not (images or draft or REPAIR.search(text)):
         return None
     if draft and ids and draft.get("id") not in (None, target):

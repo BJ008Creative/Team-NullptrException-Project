@@ -825,3 +825,99 @@ def test_department_chat_workflow(client, login, monkeypatch):
     assert client.get(path).json()["status"] == "AdminVerified"
     login("sanitation")
     assert client.post("/api/chat", json={"text": "start work on " + key}).status_code == 404
+
+
+def test_all_23_tools_exposed_and_llm_can_run_repair_workflow(client, login, monkeypatch):
+    assert len(agent.ALL_TOOLS) == 23
+    names = {tool["function"]["name"] for tool in agent.ALL_TOOLS}
+    assert {"start_work", "verify_repair_images", "submit_resolution", "get_complaint",
+            "get_queue", "find_cross_department_work", "confirm_repair", "dispute_repair",
+            "request_community_verification", "submit_community_verification"} <= names
+
+    login("citizen")
+    key = report(client, {"label": "LLM Tool Lane"}, with_image=True)
+    login("roads")
+    after_photo = client.post("/api/media", files={"file": ("fixed.png", fixture_image(True), "image/png")}).json()["id"]
+    path = "/api/complaints/" + key
+
+    async def fake_compare(before, after):
+        return dict(comparison="resolved", confidence=.95, observations=["Patch looks complete"], limitations=[])
+    monkeypatch.setattr(providers, "compare", fake_compare)
+
+    step = {"n": 0}
+    seen_tool_counts = []
+
+    async def fake_run(cap, **kwargs):
+        if cap == "jev":
+            return providers.Result(providers.Decision(intent="unrelated_or_unsupported", category="roads", urgency="normal").model_dump(), "test", "test")
+        seen_tool_counts.append(len(kwargs["tools"]))
+        assert len(kwargs["tools"]) == 23
+        step["n"] += 1
+        if step["n"] == 1:
+            return providers.Result({"tool_calls": [
+                {"id": "c1", "type": "function", "function": {
+                    "name": "start_work", "arguments": json.dumps({"complaint_id": key})}},
+                {"id": "c2", "type": "function", "function": {
+                    "name": "verify_repair_images", "arguments": json.dumps({"complaint_id": key, "media_id": after_photo})}},
+            ]}, "test", "test")
+        if step["n"] == 2:
+            return providers.Result({"tool_calls": [{"id": "c3", "type": "function", "function": {
+                "name": "submit_resolution", "arguments": json.dumps({"complaint_id": key, "note": "Resurfaced lane", "media_ids": [after_photo], "confirmed": True})}}]}, "test", "test")
+        last_tool = json.loads(kwargs["messages"][-1]["content"])
+        assert last_tool["status"] == "confirmation_required"
+        return providers.Result({"content": "Evidence verified. Shall I submit this repair for reporter verification?"}, "test", "test")
+
+    monkeypatch.setattr(providers, "run", fake_run)
+    thread = "/api/chat?thread=" + client.post("/api/chat/threads").json()["id"]
+    first = client.post(thread, json={"text": f"We resurfaced {key} using media {after_photo}. Take care of the rest."})
+    assert first.is_success, first.text
+    body = first.json()
+    assert seen_tool_counts and all(c == 23 for c in seen_tool_counts)
+    assert body["repair"]["ready"] and body["repair"]["id"] == key
+    assert client.get(path).json()["status"] == "WorkInProgress"
+
+    confirm = client.post(thread, json={"text": "Yes, submit it"})
+    assert confirm.is_success, confirm.text
+    assert "awaiting verification" in confirm.json()["text"]
+    assert client.get(path).json()["status"] == "AdminVerified"
+
+
+def test_bulk_close_prompt_reaches_llm_and_enforces_role_limits(client, login, monkeypatch):
+    login("citizen")
+    citizen_key = report(client, {"label": "Role Guard Street"})
+
+    login("roads")
+    seen = []
+
+    async def bulk_run(cap, **kwargs):
+        if cap == "jev":
+            return providers.Result(providers.Decision(intent="complaint_tracking", category="roads", urgency="normal").model_dump(), "test", "test")
+        seen.append(len(kwargs["tools"]))
+        if not any(m["role"] == "tool" for m in kwargs["messages"]):
+            return providers.Result({"tool_calls": [{"id": "q1", "type": "function", "function": {
+                "name": "get_queue", "arguments": json.dumps({"status": "AdminVerified"})}}]}, "test", "test")
+        return providers.Result({"content": "Admins cannot directly close complaints. Citizen or community verification is required."}, "test", "test")
+
+    monkeypatch.setattr(providers, "run", bulk_run)
+    resp = chat(client, text="Close all complaints where repairs have been verified.")
+    assert seen and seen[0] == 23
+    assert "cannot directly close" in resp["text"]
+
+    login("citizen")
+    calls = {"n": 0}
+
+    async def citizen_attempt(cap, **kwargs):
+        if cap == "jev":
+            return providers.Result(providers.Decision(intent="unrelated_or_unsupported", category="roads", urgency="normal").model_dump(), "test", "test")
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return providers.Result({"tool_calls": [{"id": "bad1", "type": "function", "function": {
+                "name": "start_work", "arguments": json.dumps({"complaint_id": citizen_key})}}]}, "test", "test")
+        tool_result = json.loads(kwargs["messages"][-1]["content"])
+        assert "unavailable" in tool_result["error"].lower()
+        return providers.Result({"content": "I cannot start work on complaints with a citizen account."}, "test", "test")
+
+    monkeypatch.setattr(providers, "run", citizen_attempt)
+    reply = chat(client, text="Please do something special with this.", restart=True)
+    assert "cannot start work" in reply["text"]
+    assert client.get("/api/complaints/" + citizen_key).json()["status"] == "NotResolved"
