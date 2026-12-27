@@ -1,6 +1,7 @@
 import re
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import secrets
@@ -8,7 +9,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta, timezone
 from typing import Annotated
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from fastapi import Depends, FastAPI, File, Form, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -19,14 +20,14 @@ from sqlalchemy.orm import Session as OrmSession
 
 from . import agent, approval, providers
 from .db import (
-    DEMO, ROOT, Audit, Complaint, Content, Conversation, Draft, Evidence, LoginSession, Media,
+    DEMO, ROOT, SERVERLESS, AdminInviteUse, Membership, MediaPayload, Audit, Complaint, Content, Conversation, ChatThread, Draft, Evidence, LoginSession, Media,
     Notification, Operation, Preference, Report, ProviderSetting, Session, User, Verification, now,
 )
 from .map_region import SOUTH_INDIA_BOUNDS, in_south_india
-from .schemas import Action, Approval, Chat, CommunityResponse, Credential, Login, MapPin, Preferences, Register, Settings
+from .schemas import Action, AdminRegister, Approval, Chat, CommunityResponse, Credential, Login, MapPin, Preferences, Register, Settings
 from .services import (
-    DEPARTMENTS, MEDIA_ROOT, attach, audit, bad, can_publish_pin, config, current_resolution, details,
-    evidence_json, get_issue, issue_json, maintenance, media_for, notify_department, provenance,
+    DEPARTMENTS, MEDIA_ROOT, SPEECH_LANGUAGES, attach, audit, bad, can_publish_pin, config, current_resolution, details,
+    evidence_json, get_issue, issue_json, maintenance, media_bytes, media_for, notify_department, provenance,
     query_queue, request_community, require, resolution_event, scope, submit_draft, transition,
 )
 
@@ -52,6 +53,9 @@ def run_maintenance():
 
 @asynccontextmanager
 async def lifespan(_):
+    if SERVERLESS:
+        yield
+        return
     MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
     task = asyncio.create_task(worker())
     try:
@@ -162,7 +166,7 @@ def login(payload: Login, request: Request, response: Response, db: Db):
     user = db.scalar(select(User).where(User.email == payload.email.lower()))
     verified = passwords.verify(payload.password, user.password if user else dummy_password)
     if not user or not verified:
-        bad("Email or password is incorrect.", 401)
+        bad("Incorrect password." if user else "This email is not registered. Create an account to continue.", 401)
     return session_cookie(db, user, request, response)
 
 
@@ -177,6 +181,32 @@ def register(payload: Register, request: Request, response: Response, db: Db):
         return session_cookie(db, user, request, response)
     except IntegrityError:
         bad("An account already uses that email.", 409)
+
+
+@app.post("/api/auth/register-admin", status_code=201)
+def register_admin(payload: AdminRegister, request: Request, response: Response, db: Db):
+    if len(payload.password) < 12:
+        bad("Use at least 12 characters for your password.", 422)
+    digest = hashlib.sha256(payload.invitation.encode()).hexdigest()
+    department = json.loads(os.getenv("ADMIN_INVITE_HASHES") or "{}").get(digest)
+    if department not in DEPARTMENTS or db.get(AdminInviteUse, digest):
+        bad("This invite code is invalid or has already been used.", 403)
+    user = User(name=payload.name, email=payload.email.lower(), password=passwords.hash(payload.password),
+                role="admin", developer=False)
+    db.add(user)
+    try:
+        db.flush()
+    except IntegrityError:
+        bad("An account already uses that email.", 409)
+    db.add(Membership(user_id=user.id, department_id=department))
+    # The unique digest consumes the code atomically, even on simultaneous signups.
+    db.add(AdminInviteUse(digest=digest, user_id=user.id))
+    try:
+        db.flush()
+    except IntegrityError:
+        bad("This invite code is invalid or has already been used.", 403)
+    audit(db, user, "admin_registered", user.id, department=department)
+    return session_cookie(db, user, request, response)
 
 
 @app.post("/api/auth/logout")
@@ -316,12 +346,16 @@ async def upload(db: Db, user: Account, file: UploadFile = File()):
     db.add(item)
     db.flush()
     path = MEDIA_ROOT / item.id
-    path.write_bytes(data)
+    if SERVERLESS:
+        db.add(MediaPayload(media_id=item.id, data=data))
+    else:
+        path.write_bytes(data)
     try:
         provenance(db, user, modality, "user-provided", modality, {"name": name, "mime": mime, "size": len(data)}, media=item.id)
         db.commit()
     except BaseException:
-        path.unlink(missing_ok=True)
+        if not SERVERLESS:
+            path.unlink(missing_ok=True)
         raise
     return {"id": item.id, "name": name, "mime": mime}
 
@@ -348,6 +382,8 @@ def read_media(key: str, db: Db, user: Account):
                         break
         if not can_read:
             bad("Media not found.", 404)
+    if SERVERLESS:
+        return Response(media_bytes(row), media_type=row.mime, headers={"Cache-Control": "private, no-store"})
     path = MEDIA_ROOT / row.id
     if not path.is_file():
         bad("Media not found.", 404)
@@ -377,6 +413,16 @@ def active_providers(db: Db, user: Account):
         for cap in providers.CAPS}}
 
 
+def validate_speech(value, settings):
+    allowed = settings["languages"].split(",")
+    detected = (value.get("language") or "").lower()
+    unsupported = detected and detected not in allowed and detected not in {SPEECH_LANGUAGES[c] for c in allowed}
+    foreign_script = any(ch.isalpha() and not re.match(r"[a-zA-Z\u0600-\u06ff\u0900-\u0d7f]", ch)
+                         for ch in value["text"])
+    if unsupported or foreign_script or not value["text"].strip():
+        bad("I couldn’t identify the language. Choose your language beside the mic and try again.", 422)
+
+
 @app.post("/api/dictate")
 async def dictate(db: Db, user: Account, file: UploadFile = File(), language: str = Form(default="")):
     settings = config(db)
@@ -393,6 +439,7 @@ async def dictate(db: Db, user: Account, file: UploadFile = File(), language: st
         result = await providers.run("asr", recording=(f"voice{FORMAT_EXT[mime]}", data, mime), language=language)
     except providers.ProviderError:
         bad("Could not transcribe this recording. Check the speech provider or type your message.", 503)
+    validate_speech(result.value, settings)
     return {"text": result.value["text"]}
 
 
@@ -408,6 +455,7 @@ async def transcribe(db: Db, user: Account, media_id: str = Form(), language: st
             bad("Whisper is unconfigured. Recording was retained. Type your description or configure an ASR provider.", 503)
         bad("Transcription is temporarily unavailable. Recording was retained.", 503)
     parent = db.scalar(select(Content.id).where(Content.media_id == media.id, Content.kind == "audio").limit(1))
+    validate_speech(outcome.value, config(db))
     language = outcome.value["language"] or language or None
     content_id = provenance(db, user, "transcript", "AI-generated", "audio", outcome.value, parent=parent,
                             media=media.id, model=outcome.metadata, language=language)
@@ -415,33 +463,146 @@ async def transcribe(db: Db, user: Account, media_id: str = Form(), language: st
     return {**outcome.value, "id": content_id}
 
 
-def conversation(db, user, lock=False):
+def conversation(db, user, lock=False, thread="main"):
+    if thread != "main":
+        query = select(ChatThread).where(ChatThread.id == thread, ChatThread.owner_id == user.id)
+        row = db.scalar(query.with_for_update() if lock else query)
+        if not row:
+            bad("Chat not found.", 404)
+        return row
     query = select(Conversation).where(Conversation.id == user.id)
     row = db.scalar(query.with_for_update() if lock else query)
-    # Delay inserting new conversations until model calls and their audit writes finish.
     return row if row else Conversation(id=user.id, messages=[])
 
 
+@app.get("/api/chat/threads")
+def list_threads(db: Db, user: Account):
+    rows = db.execute(select(ChatThread.id, ChatThread.title, ChatThread.updated_at)
+                      .where(ChatThread.owner_id == user.id, ChatThread.title != ""))
+    items = [{"id": key, "title": title, "at": utc(at).isoformat()} for key, title, at in rows]
+    legacy = db.get(Conversation, user.id)
+    if legacy and legacy.messages:
+        title = next((m["text"] for m in legacy.messages if m["role"] == "user" and m["text"]), "Earlier chat")
+        items.append({"id": "main", "title": title[:80], "at": legacy.messages[-1]["at"]})
+    return sorted(items, key=lambda item: item["at"], reverse=True)
+
+
+@app.post("/api/chat/threads", status_code=201)
+def new_thread(db: Db, user: Account):
+    row = ChatThread(owner_id=user.id, messages=[])
+    db.add(row)
+    db.commit()
+    return {"id": row.id}
+
+
+def repair_old_preview(db, user, row):
+    """Recover pre-validation previews without losing the original report or evidence."""
+    preview = row.messages[-1].get("preview") if row.messages else None
+    if not preview or preview.get("has_coordinates") or agent.usable_place({"label": preview["location"]}):
+        return
+    draft = db.get(Draft, preview["id"])
+    if not draft or draft.owner_id != user.id or draft.complaint_id:
+        return
+    data = draft.data
+    row.pending = {"waiting": "location", "text": data["description"], "place": None,
+                   "media_ids": data["media_ids"], "transcripts": data.get("original_transcripts", []),
+                   "decision": data.get("assessment")}
+    row.messages = [*row.messages[:-1], {**row.messages[-1], "preview": None, "needs": "location",
+                    "text": "Which street or nearby landmark is this on? You can also share your location."}]
+
+
 @app.get("/api/chat")
-def history(db: Db, user: Account):
-    row = db.get(Conversation, user.id)
-    return {"messages": row.messages if row else [], "pending": bool(row and row.pending)}
+def history(db: Db, user: Account, thread: str = "main"):
+    row = conversation(db, user, thread=thread)
+    repair_old_preview(db, user, row)
+    return {"messages": row.messages, "pending": bool(row.pending)}
+
+
+SUBMIT = re.compile(
+    r"(?:(?:yes[, ]+|please |go ahead and )*(?:submit|send|file|approve|confirm)(?: and submit)?"
+    r"(?: (?:it|this|that|(?:my |the |this )?(?:complaint|report|request)))?(?: now| please| kar do| karo)?"
+    r"|yes|हाँ|हां|जमा कर दो|सबमिट करो|জমা দিন)[.! ]*", re.I)
+REPAIR = re.compile(
+    r"(?:please )?(?:(?P<first>CV-[A-F0-9]{4,8})[,: ]+)?"
+    r"(?P<action>confirm(?: the)? repair|confirm|(?:(?:it|this|the issue|the problem|the repair|the road|the pothole) (?:is |has been |was )|it's )?(?:fixed|resolved|not fixed|still broken|still not fixed|unresolved|not resolved|still unresolved)|dispute|request community verification|ask the community)"
+    r"(?: (?:for )?(?P<last>CV-[A-F0-9]{4,8}))?(?:[,:-] +(?P<note>.+))?[.! ]*", re.I)
+
+
+async def repair_in_chat(db, user, payload, request, match):
+    own = set(db.scalars(query_queue(db, user).where(Complaint.status == "AdminVerified")
+                         .with_only_columns(Complaint.id)))
+    invites = {v.complaint_id: v.id for v in db.scalars(select(Verification).join(
+        Complaint, Complaint.id == Verification.complaint_id).where(
+        Verification.citizen_id == user.id, Verification.state == "pending",
+        Verification.expires_at > now(), Complaint.status == "AdminVerified"))}
+    targets = own | invites.keys()
+    key = (match["first"] or match["last"] or "").upper()
+    if match["first"] and match["last"]:
+        bad("Please verify one complaint at a time.", 422)
+    if not key:
+        if len(targets) != 1:
+            bad("Include the complaint ID. Awaiting verification: " + ", ".join(sorted(targets))
+                if targets else "No repairs are awaiting your verification.", 422)
+        key = next(iter(targets))
+    if key not in targets:
+        bad("That repair is not awaiting your verification.", 409)
+    phrase = match["action"].lower()
+    action = ("community" if "community" in phrase else
+              "dispute" if phrase.endswith(("not fixed", "still broken", "unresolved", "not resolved", "dispute")) else "confirm")
+    note = match["note"] or payload.text.strip()
+    if key in own:
+        if action != "dispute" and payload.media_ids:
+            bad("Only disputes need supporting attachments. Remove the files to continue.", 422)
+        receipt = act(key, Action(action=action, approved=True, note=note, media_ids=payload.media_ids),
+                               request, db, user)
+    else:
+        if action == "community":
+            bad("You already have an invitation to verify this repair.", 422)
+        if not payload.media_ids:
+            bad("Attach a current photo and send your observation again.", 422)
+        receipt = await submit_verification(invites[key], CommunityResponse(
+            outcome="fixed" if action == "confirm" else "unresolved", approved=True,
+            feedback=note, media_ids=payload.media_ids), request, db, user)
+    return {"text": f"{key} · {receipt['status']}"}
 
 
 @app.post("/api/chat")
-async def chat(payload: Chat, db: Db, user: Account):
+async def chat(payload: Chat, request: Request, db: Db, user: Account):
     if not (payload.text.strip() or payload.media_ids or payload.place or payload.text_only or payload.restart):
         bad("Enter a message or add evidence.", 422)
     # Lock the owning user before opening the conversation, including its first turn.
     db.scalar(select(User).where(User.id == user.id).with_for_update())
-    convo = conversation(db, user, lock=True)
-    if user.role == "citizen" and re.fullmatch(r"(?:yes(?:[,]?\s+submit)?|submit|approve|हाँ|हां)[.! ]*", payload.text.strip(), re.I) and not (payload.place or payload.media_ids):
+    thread = request.query_params.get("thread", "main")
+    convo = conversation(db, user, lock=True, thread=thread)
+    repair_old_preview(db, user, convo)
+    text = payload.text.strip()
+    citizen = user.role == "citizen"
+    if citizen and not SUBMIT.fullmatch(text) and (match := REPAIR.fullmatch(text)):
+        return await repair_in_chat(db, user, payload, request, match)
+    if citizen and SUBMIT.fullmatch(text) and not (payload.place or payload.media_ids):
         waiting = (convo.pending or {}).get("waiting")
-        guidance = {"location": "Send the name of the street, park, or landmark first.",
-                    "description": "Describe the issue you want to report first.",
-                    "consistency": "Replace the photo or continue with text only first."}
-        result = {"text": guidance[waiting], "needs": waiting} if waiting in guidance else {
-            "text": "Use Approve and submit on your complaint preview. If there is no preview, send the issue description and location."}
+        last = convo.messages[-1] if convo.messages and not payload.restart else {}
+        preview = last.get("preview")
+        if preview and not waiting:
+            return submit_preview(Approval(draft_id=preview["id"], approved=True, public=payload.public, pin=payload.pin),
+                           db, user, text, thread)
+        guidance = {"location": "Which street or landmark is this near?",
+                    "description": "What issue should I report?",
+                    "consistency": "Send a replacement photo or say ‘continue with text only’."}
+        if last.get("submitted"):
+            result = {"text": last["text"], "submitted": last["submitted"]}
+        elif waiting:
+            result = {"text": guidance[waiting], "needs": waiting}
+        else:
+            result = {"text": "What should I report, and where did it happen?"}
+    elif citizen and not payload.restart and re.fullmatch(r"(?:see|use|show)(?: me)? (?:my |the )?(?:above|previous|last) (?:problem|report|complaint|preview)[.! ]*", text, re.I):
+        result = {"text": "What issue should I report?"}
+        for row in reversed(convo.messages):
+            if row.get("submitted") or row.get("preview") or row.get("needs"):
+                result = {k: row[k] for k in ("text", "preview", "needs", "submitted", "items") if k in row}
+                break
+            if row.get("restart"):
+                break
     elif payload.restart and not payload.text.strip() and not payload.media_ids:
         convo.pending = None
         result = {"text": "Tell me about the new issue whenever you’re ready."}
@@ -455,12 +616,22 @@ async def chat(payload: Chat, db: Db, user: Account):
 
 
 @app.post("/api/chat/approve")
-def approve(payload: Approval, db: Db, user: Account):
+def approve(payload: Approval, db: Db, user: Account, thread: str = "main"):
+    return submit_preview(payload, db, user, "Approve complaint", thread)
+
+
+def submit_preview(payload, db, user, label, thread):
     require(user, "citizen")
     db.scalar(select(User).where(User.id == user.id).with_for_update())
     draft = db.get(Draft, payload.draft_id)
     if not draft or draft.owner_id != user.id:
         bad("This preview is unavailable.", 404)
+    convo = conversation(db, user, True, thread)
+    if draft.data.get("thread", "main") != thread:
+        bad("This preview belongs to another chat.", 409)
+    if not agent.usable_place({"label": draft.data["location"], "lat": draft.data.get("lat"),
+                               "lng": draft.data.get("lng")}) and not draft.complaint_id:
+        bad("Please add a street name or nearby landmark first.", 422)
     replay = bool(draft.complaint_id)
     if not replay:
         data = {**draft.data, "public": payload.public}
@@ -477,13 +648,15 @@ def approve(payload: Approval, db: Db, user: Account):
     text = (f"Your report was linked to {issue.id}. Your evidence was saved and the issue’s priority was reviewed."
             if linked else f"Complaint {issue.id} was submitted to {DEPARTMENTS[issue.department_id]}.")
     result = {"text": text, "items": [agent.slim(issue_json(db, issue))], "submitted": draft.id}
-    reply = agent.persist_response(db, user, conversation(db, user, True), "Approve complaint", result) if not replay else result
+    reply = agent.persist_response(db, user, convo, label, result) if not replay else result
     db.commit()
     return reply
 
 
 def existing_operation(db, user, request, payload):
     value = request.headers.get("Idempotency-Key")
+    if not value and request.url.path == "/api/chat":
+        value = str(uuid4())
     if value is None:
         bad("An Idempotency-Key header is required.", 422)
     try:
@@ -562,7 +735,7 @@ def act(key: str, payload: Action, request: Request, db: Db, user: Account):
             "confirm": "Repair confirmed. The complaint is complete.", "dispute": "Dispute recorded. The issue was reopened.",
             "community": "Nearby opted-in citizens were invited to verify the repair.", "evidence": "Evidence was added."
         }[action], "items": [agent.slim(issue_json(db, issue))]}
-        agent.persist_response(db, user, conversation(db, user, True), action.capitalize(), reply)
+        agent.persist_response(db, user, conversation(db, user, True, request.query_params.get("thread", "main")), payload.note if request.url.path == "/api/chat" else action.capitalize(), reply)
     db.add(Operation(user_id=user.id, id=op, fingerprint=digest, result=result))
     db.commit()
     return result
@@ -645,7 +818,7 @@ async def submit_verification(key: str, payload: CommunityResponse, request: Req
                else "A community verifier reported that the issue remains.", refs)
     audit(db, user, "community_response", issue.id, invitation=key, outcome=payload.outcome, evidence=refs)
     result = {"complaint_id": issue.id, "status": status, "assessment": invitation.assessment}
-    agent.persist_response(db, user, conversation(db, user, True), "Send verification",
+    agent.persist_response(db, user, conversation(db, user, True, request.query_params.get("thread", "main")), payload.feedback if request.url.path == "/api/chat" else "Send verification",
         {"text": f"Your community observation for {issue.id} was recorded."})
     db.add(Operation(user_id=user.id, id=op, fingerprint=digest, result=result))
     db.commit()

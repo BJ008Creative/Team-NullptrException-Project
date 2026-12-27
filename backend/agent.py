@@ -9,7 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from sqlalchemy import select
 
 from . import approval, providers
-from .db import Complaint, Content, Draft, Policy, now
+from .db import ChatThread, Complaint, Content, Draft, Policy, now
 from .schemas import Chat
 from .services import (
     DEPARTMENTS, config, cross_department, get_issue, issue_json, media_for, provenance,
@@ -108,6 +108,47 @@ def definition(name, summary, fields=None, required=()):
     }}}
 
 
+# Generic descriptions don't identify a place a repair crew can find.
+GENERIC_LOCATION = set("""
+a an the this that my our some your near nearby next to in on at by outside behind front of
+here there somewhere around area locality place location city town village neighborhood neighbourhood
+road rd street st lane junction crossing footpath pavement sidewalk highway bridge main service side
+park bench school hospital bus stop market shop building house home office station gate corner
+middle center centre opposite across from right left just very close it is its and pothole
+i don t know unknown same yes no please help me fix submit report that s
+big deep huge large small broken bad unsafe dangerous busy damaged urgent immediately urgently
+asap now today yesterday again still only can you tell what why how where which name not sure
+of course around here somewhere nearby there its full holes potholes water garbage traffic
+""".split())
+
+
+def usable_place(place):
+    if not place:
+        return False
+    if place.get("lat") is not None and place.get("lng") is not None:
+        return True
+    label = place["label"].casefold().strip(" .!?,")
+    if label in {"सड़क", "सड़क पर", "मेरे घर के पास", "यहाँ", "রাস্তা", "রাস্তায়", "এখানে"}:
+        return False
+    if "?" in label or re.search(r"\b(?:no idea|don.t know|can.t say|i dunno)\b", label):
+        return False
+    return bool(set(re.findall(r"\w+", label)) - GENERIC_LOCATION)
+
+
+def named_place(text, *, follow_up=False):
+    if follow_up and "?" in text:
+        return None
+    # Prefer specific landmarks over a preceding generic phrase like "on the road".
+    parts = re.split(r"\b(?:in front of|next to|outside|opposite|near|at|on|in|beside|behind)\s+", text, flags=re.I)
+    candidates = parts[1:] or ([text] if follow_up else [])
+    for part in candidates:
+        label = re.split(r"[.!?\n]", part)[0].strip(" ,")[:250]
+        candidate = {"label": label, "lat": None, "lng": None}
+        if usable_place(candidate):
+            return candidate
+    return None
+
+
 def create_graph(db, user, conversation):
     settings = config(db)
 
@@ -115,6 +156,9 @@ def create_graph(db, user, conversation):
         request = state["request"]
         pending = None if request.restart else conversation.pending
         original = request.text.strip()
+        if pending and re.fullmatch(r"(?:continue with )?text only[.! ]*", original, re.I):
+            request.text_only = True
+            original = ""
         assets = media_for(db, user, request.media_ids)
         transcripts = []
         for key in request.transcripts:
@@ -128,20 +172,15 @@ def create_graph(db, user, conversation):
         place = request.place.model_dump() if request.place else pending.get("place") if pending else None
         text = original
         if pending:
-            if pending["waiting"] == "location" and not request.place and original and not assets_differ(assets, pending):
-                if not re.search(r"\b(?:cancel|track|policy|how)\b", original.lower()):
-                    place = {"label": original[:250], "lat": None, "lng": None}
-                    text = pending["text"]
+            if pending["waiting"] == "location":
+                place = request.place.model_dump() if request.place else named_place(original, follow_up=True)
+                text = pending["text"]
             elif not original:
                 text = pending["text"]
             elif pending["waiting"] == "description":
                 text = f'{pending["text"]} {original}'.strip() if pending["text"] else original
-        if text:
-            location = re.search(r"\b(?:at|in)\s+([^.!?\n]{4,100})", text, re.I)
-            if not location:
-                location = re.search(r"\b(?:on|outside|in front of)\s+([^.!?\n]{4,100})", text, re.I)
-            if location and not place:
-                place = {"label": location[1].strip(), "lat": None, "lng": None}
+        if not usable_place(place):
+            place = named_place(text)
         active_images = [m for m in assets if m.mime.startswith("image/")][-3:]
         exclude_images = request.text_only or (pending and pending.get("text_only") and not request.media_ids)
         if exclude_images:
@@ -200,6 +239,9 @@ def create_graph(db, user, conversation):
                 raise HTTPException(422, "The classifier could not accept this input. Revise the message and try again.") from exc
             decision = rules(description, state["visuals"], user.role, bool(state["pending"]))
             source = {"provider": "local", "model": "rules", "fallback": True, "reason": exc.category}
+        if state["pending"] and state["pending"]["waiting"] == "location" and not state["request"].media_ids:
+            # A street name is a continuation of the classified report.
+            decision = state["pending"].get("decision") or decision
         if not state["visuals"]:
             decision["text_image_consistency"] = decision["image_relevance"] = None
         if not state["transcripts"]:
@@ -245,21 +287,25 @@ def create_graph(db, user, conversation):
             observations = "; ".join(o for image in images for o in image.get("observations", []))[:280]
             answer = ("The image and description need another look. " + (observations + " " if observations else "") +
                       "Describe what the image shows, attach a replacement, or continue with text only.")
-        elif not text or decision["category"] == "unknown" or decision["context_sufficiency"] < .45:
+        elif not text or decision["category"] == "unknown":
             waiting = "description"
             answer = "What happened? Describe the civic issue in a few words so I can route it to the right department."
         elif not place:
             waiting = "location"
-            answer = "Where did this happen? Reply with a street or landmark, or share a location."
+            answer = "Which street or nearby landmark is this on? You can also share your location."
+        elif decision["context_sufficiency"] < .45 and not (state["pending"] and state["pending"]["waiting"] == "location"):
+            waiting = "description"
+            answer = "What needs repair at this location?"
         decision["clarification_required"] = bool(waiting)
         classification = provenance(db, user, "classification", "AI-generated", "text", decision,
                                     parent=canonical, model=state["source"])
         if waiting:
             return {"result": {"text": answer, "needs": waiting}, "pending": {
-                "waiting": waiting, "text": text or state["original"], "media_ids": ids, "place": place,
+                "waiting": waiting, "decision": decision, "text": text or state["original"], "media_ids": ids, "place": place,
                 "transcripts": state["transcripts"], "text_only": request.text_only or bool(state["pending"] and state["pending"].get("text_only") and not request.media_ids),
             }}
         draft = Draft(owner_id=user.id, data={
+            "thread": conversation.id if isinstance(conversation, ChatThread) else "main",
             "title": text.split("\n")[0][:86], "description": text, "original": state["original"] or text,
             "location": place["label"], "lat": place["lat"], "lng": place["lng"],
             "category": decision["category"], "urgency": decision["urgency"],
@@ -271,7 +317,7 @@ def create_graph(db, user, conversation):
         db.add(draft)
         db.flush()
         approval.start(db, "intake", draft.id)
-        return {"result": {"text": "Review this summary. I’ll submit the report when you approve it.",
+        return {"result": {"text": "Review this report and say “submit it” to send it.",
                            "preview": {"id": draft.id, "description": text, "location": place["label"],
                                        "has_coordinates": place["lat"] is not None and place["lng"] is not None,
                                        "department": DEPARTMENTS[decision["category"]], "urgency": decision["urgency"],
@@ -282,7 +328,7 @@ def create_graph(db, user, conversation):
         passages = retrieve(db, state["text"]) if intent == "general_question" else []
         role_file = "admin" if user.role == "admin" else "citizen"
         prompt = (ROOT / "prompts/shared_rules.txt").read_text() + (ROOT / f"prompts/{role_file}_system_prompt.txt").read_text()
-        prompt += "\nReply in the language of the latest user message. Complaint submission requires the preview approval button. Do not claim the submission service is down or promise a later alert without a tool result. Routing: " + json.dumps(state["decision"])
+        prompt += "\nReply in the language of the latest user message. Use only English or an Indian language. Use English when unclear. Keep replies brief and plain, without Markdown. Users can say submit it after a preview or reply fixed, still broken, or request community verification with a complaint ID. Never direct them to buttons or request coordinates. Do not claim the submission service is down or promise a later alert without a tool result. Routing: " + json.dumps(state["decision"])
         if passages:
             prompt += "\nPrototype policy excerpts: " + json.dumps(passages)
         recent = [] if state["request"].restart else conversation.messages[-10:]
@@ -307,7 +353,7 @@ def create_graph(db, user, conversation):
         maxed = state["iterations"] >= LIMIT
         if maxed:
             return {"calls": [], "result": {"text": "I reached the lookup limit. Ask about one complaint or area at a time."}}
-        if intent == "general_question" and not state["context"]:
+        if intent == "general_question" and not state["context"] and not providers.configured(db, "conversation"):
             return {"calls": [], "result": {"text": "The prototype policy does not cover that question."}}
         try:
             result = await providers.run("planner" if tools else "conversation", messages=state["messages"], tools=tools)
@@ -318,7 +364,9 @@ def create_graph(db, user, conversation):
                                                                         "tool_calls": calls}]}
             return {"calls": [], "result": {"text": msg.get("content") or "I couldn’t answer that request.",
                                              "sources": state["context"]}}
-        except providers.ProviderError:
+        except providers.ProviderError as exc:
+            if exc.category != "configuration_required":
+                raise HTTPException(503, "I couldn’t reach the chat service. Please try again shortly.") from exc
             tool_output = [m for m in state["messages"] if m["role"] == "tool"]
             if tool_output:
                 data = json.loads(tool_output[-1]["content"])
@@ -398,10 +446,6 @@ def slim(issue):
     return {key: issue[key] for key in ("id", "title", "status", "location", "department", "priority")}
 
 
-def assets_differ(assets, pending):
-    return {m.id for m in assets} != set(pending["media_ids"])
-
-
 def message(role, text, **data):
     return {"role": role, "text": text, "at": now().isoformat(), **data}
 
@@ -410,6 +454,8 @@ def persist_response(db, user, convo, text, response, media_ids=(), restart=Fals
     db.add(convo)
     parent = provenance(db, user, "message", "user-provided", "text", {"text": text, "media_ids": list(media_ids)})
     key = provenance(db, user, "response", "AI-generated", "text", response, parent=parent)
-    convo.messages = [*convo.messages[-98:], message("user", text, media_ids=list(media_ids), content_id=parent, restart=restart),
+    if isinstance(convo, ChatThread) and not convo.title:
+        convo.title = " ".join(text.split())[:80] or "Shared evidence"
+    convo.messages = [*convo.messages, message("user", text, media_ids=list(media_ids), content_id=parent, restart=restart),
                       message("assistant", **response, content_id=key)]
     return convo.messages[-1]

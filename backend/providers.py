@@ -12,7 +12,7 @@ from cryptography.fernet import Fernet
 from pydantic import BaseModel, Field, ValidationError
 
 from .db import DEMO, ProviderSetting, Session
-from .services import MEDIA_ROOT, audit, bad
+from .services import media_bytes, audit, bad
 
 account_id: ContextVar[str | None] = ContextVar("account_id", default=None)
 
@@ -177,7 +177,7 @@ async def request(url, key, timeout, *, body=None, form=None, files=None):
 
 
 def image_part(media):
-    payload = base64.b64encode((MEDIA_ROOT / media.id).read_bytes()).decode()
+    payload = base64.b64encode(media_bytes(media)).decode()
     return {"type": "image_url", "image_url": {"url": f"data:{media.mime};base64,{payload}"}}
 
 
@@ -191,9 +191,8 @@ async def invoke(cap, provider, model, key, url, settings, *, messages=None, too
             raw = await request(url + "/audio/transcriptions", key, settings.timeout, form=form,
                                 files={"file": recording})
             return Transcript.model_validate(raw).model_dump(), raw.get("usage")
-        with (MEDIA_ROOT / media.id).open("rb") as stream:
-            raw = await request(url + "/audio/transcriptions", key, settings.timeout, form=form,
-                                files={"file": (media.name, stream, media.mime)})
+        raw = await request(url + "/audio/transcriptions", key, settings.timeout, form=form,
+                            files={"file": (media.name, media_bytes(media), media.mime)})
         return Transcript.model_validate(raw).model_dump(), raw.get("usage")
     if provider == "typesafe":
         native = {}
@@ -221,6 +220,8 @@ async def invoke(cap, provider, model, key, url, settings, *, messages=None, too
         return raw["data"][0]["embedding"], raw.get("usage")
     body = {"model": model, "messages": messages, "temperature": settings.temperature,
             "max_completion_tokens": settings.max_tokens}
+    if provider == "groq" and model.startswith("openai/gpt-oss"):
+        body["reasoning_effort"] = "low"
     if tools:
         body["tools"] = tools
         body["parallel_tool_calls"] = False
@@ -231,6 +232,8 @@ async def invoke(cap, provider, model, key, url, settings, *, messages=None, too
     if structured:
         value = json.loads(message["content"])
         schema = {"classifier": Decision, "jev": Decision, "vision": Visual, "comparison": Comparison}.get(cap)
+        if schema is Decision and isinstance(value, dict) and set(value) == {"properties"}:
+            value = value["properties"]
         return (schema.model_validate(value).model_dump() if schema else value), raw.get("usage")
     if not isinstance(message, dict) or not (message.get("content") or message.get("tool_calls")):
         raise ValueError("empty model response")
@@ -269,6 +272,10 @@ def credentials_for(db, cap):
     return settings, credentials
 
 
+def configured(db, cap):
+    return any(key for _, _, key, _ in credentials_for(db, cap)[1])
+
+
 async def run(cap, **kwargs):
     with Session() as db:
         settings, credentials = credentials_for(db, cap)
@@ -280,14 +287,14 @@ async def run(cap, **kwargs):
         call = kwargs.copy()
         if cap == "jev" and provider not in JEV_PROVIDERS:
             call["structured"] = True
-            call["messages"] = [{"role": "system", "content": "Classify this civic request. Return a JSON object matching " +
+            call["messages"] = [{"role": "system", "content": "Classify this civic request. Return one flat JSON object with intent, category, urgency and scores at the top level. Never wrap fields in properties or include the schema. A named location is optional for classification. Schema: " +
                                  json.dumps(Decision.model_json_schema())},
                                 {"role": "user", "content": json.dumps(call["state"], ensure_ascii=False)}]
         for attempt in range(settings.retries + 1):
             began = time.monotonic()
             try:
                 selected_model = ("whisper-large-v3" if cap == "asr" and provider == "groq" and
-                                  model == "whisper-large-v3-turbo" and call.get("language") == "hi" else model)
+                                  model == "whisper-large-v3-turbo" and call.get("language") in ("hi", "bn", "", None) else model)
                 value, usage = await invoke(cap, provider, selected_model, key, url, settings, **call)
             except (ValueError, TypeError, KeyError, IndexError, ValidationError):
                 last = ProviderError("invalid_response", True)
