@@ -19,6 +19,7 @@ export type Invitation = {department: string; photos: string[]; repair_at: strin
 export type Place = {label: string; lat: number | null; lng: number | null};
 export type Preview = {id: string; description: string; location: string; department: string; urgency: string; evidence_count: number; has_coordinates?: boolean};
 export type Message = {restart?: boolean;role: "user" | "assistant"; text: string; at: string; preview?: Preview; submitted?: string;
+  action?: {label: string; verify?: string; issue?: string};
   needs?: string; items?: (Pick<Issue,"id"|"title"|"status"|"department"> & {priority?: number})[];
   sources?: {document: string; section: string; text: string}[]; media_ids?: string[]};
 
@@ -55,7 +56,12 @@ export const categories: Record<string, string> = {
 
 export function date(value: string) {
   const normalized = /(?:Z|[+-]\d\d:\d\d)$/.test(value) ? value : value + "Z";
-  return new Date(normalized).toLocaleDateString(undefined, {month: "short", day: "numeric"});
+  const timestamp = new Date(normalized);
+  const minutes = Math.round((timestamp.getTime() - Date.now()) / 60000);
+  if (Math.abs(minutes) < 1) return "Just now";
+  if (Math.abs(minutes) < 60) return new Intl.RelativeTimeFormat(undefined, {numeric: "auto"}).format(minutes, "minute");
+  if (Math.abs(minutes) < 1440) return new Intl.RelativeTimeFormat(undefined, {numeric: "auto"}).format(Math.round(minutes / 60), "hour");
+  return timestamp.toLocaleDateString(undefined, {month: "short", day: "numeric"});
 }
 
 export function err(error: unknown) {

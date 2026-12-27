@@ -31,7 +31,7 @@ export function Empty({title, text}: {title: string; text: string}) {
 }
 
 export function IssueRows({issues, admin, onOpen}: {issues: Issue[]; admin?: boolean; onOpen: (id: string) => void}) {
-  if (!issues.length) return <Empty title="No complaints here" text="Complaints will appear here when they match your view."/>;
+  if (!issues.length) return <Empty title="No complaints here" text={admin ? "New reports assigned to your department appear here. Try clearing any filters." : "Start a report in the assistant, or clear your filters to find an existing complaint."}/>;
   return <div className="issue-rows">{issues.map(issue => <button className="issue-row" key={issue.id} onClick={() => onOpen(issue.id)}>
     <CategoryIcon category={issue.category}/>
     <span className="issue-name"><strong>{issue.title}</strong><small>{issue.id} <span>·</span> {issue.location}</small></span>
@@ -137,7 +137,7 @@ export function SectionHead({title, children}: {title: string; children?: ReactN
 }
 
 export function QueryState({query}: {query: {isPending: boolean; error: unknown; refetch: () => unknown}}) {
-  if (query.isPending) return <p className="loading" role="status">Loading...</p>;
+  if (query.isPending) return <div className="query-skeleton" role="status"><span className="sr-only">Loading…</span><i/><i/><i/></div>;
   const reason = query.error instanceof Error ? query.error.message : String(query.error);
   if (query.error) return <div className="panel-body query-error" role="alert">
     <span>{reason === "Failed to fetch" ? "Couldn’t load updates. Check your connection." : reason}</span>

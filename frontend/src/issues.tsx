@@ -16,9 +16,24 @@ const actions: Record<Action, string> = {
   community: "Request community verification", evidence: "Add evidence", escalate: "Escalate",
 };
 
+function EvidenceComparison({before, after}: {before: string; after: string}) {
+  const [position, setPosition] = useState(50);
+  return <figure className="repair-comparison">
+    <div className="repair-photos">
+      <img src={after} alt="After repair"/>
+      <img src={before} alt="Before repair" style={{clipPath: `inset(0 ${100 - position}% 0 0)`}}/>
+      <div className="comparison-divider" style={{left: `${position}%`}}/>
+    </div>
+    <label>Compare before and after
+      <input type="range" min={0} max={100} value={position} onChange={event => setPosition(Number(event.target.value))}/>
+    </label>
+    <figcaption><span>Before repair</span><span>After repair</span></figcaption>
+  </figure>;
+}
+
 function EvidenceInput({files, setFiles, required = false}: {files: File[]; setFiles: (files: File[]) => void; required?: boolean}) {
   const [overflow, setOverflow] = useState("");
-  return <><label className="evidence-input"><Camera size={21}/><span>{files.length ? files.map(file => file.name).join(", ") :
+  return <><label className="evidence-input"><Camera size={21}/><span>{files.length ? `${files.length} ${files.length === 1 ? "photo" : "photos"} selected` :
     required ? "Choose an evidence photo" : "Attach evidence photos (optional)"}</span>
     <small>Up to 8 photos</small><input type="file" accept="image/jpeg,image/png,image/webp" multiple required={required}
       onChange={e => {
@@ -102,6 +117,8 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
     } catch (error) {setError(err(error));}
     finally {setBusy(false);}
   }
+  const before = row?.evidence.find(item => item.kind === "original" && item.mime.startsWith("image/"));
+  const after = row?.evidence.findLast(item => item.kind === "resolution" && item.mime.startsWith("image/"));
   return <Dialog title={row?.id || "Complaint details"} onClose={onClose}>
     {issue.isPending && <p className="loading">Loading complaint…</p>}
     {issue.isError && <Fault message={err(issue.error)}/>}
@@ -118,13 +135,23 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
         selectedPin={pin} onPick={setPin}/></Suspense>
         <p>This publishes the approximate issue location on the public map.</p>
         <Button disabled={!pin || busy} onClick={publishPin}>Publish pin</Button></>}
-      {admin && <div className="notice-box">{row.sla_flag ? "Response target exceeded. " : ""}
-        {row.priority_reasons.map(item => `${item.label} +${item.points}`).join(" · ")}</div>}
+      {admin && <section className="priority-breakdown">
+        <h3>Priority breakdown</h3>
+        {row.sla_flag && <p>Response target exceeded</p>}
+        <dl>{row.priority_reasons.map(item => <div key={item.label}><dt>{item.label}</dt><dd>+{item.points}</dd></div>)}</dl>
+      </section>}
       {row.resolution && <div className="resolution"><h3><ShieldCheck size={19}/>Department repair summary</h3><p>{row.resolution}</p></div>}
-      {!!row.evidence.length && <><h3>Evidence</h3><div className="evidence-grid">{row.evidence.map(item =>
-        <figure key={item.id}>{item.mime.startsWith("image/") ?
-          <a href={`/api/media/${item.media_id}`} target="_blank" rel="noreferrer"><img src={`/api/media/${item.media_id}`} alt={item.name}/></a> :
-          <audio controls src={`/api/media/${item.media_id}`}/>}<figcaption>{item.kind.replace("_", " ")} · {item.name}</figcaption></figure>)}</div></>}
+      {before && after && <EvidenceComparison before={`/api/media/${before.media_id}`} after={`/api/media/${after.media_id}`}/>}
+      {!!row.evidence.length && <section aria-label="Evidence">
+        <h3>Evidence</h3>
+        <div className="evidence-grid">{row.evidence.map(item => {
+          const label = item.kind === "original" ? "Before repair" : item.kind === "resolution" ? "After repair" : "Additional evidence";
+          const url = `/api/media/${item.media_id}`;
+          return <figure key={item.id}>{item.mime.startsWith("image/") ?
+            <a href={url} target="_blank" rel="noreferrer" aria-label={`Open ${label.toLowerCase()} photo at full size`}><img src={url} alt={label}/></a> :
+            <audio controls src={url}/>}<figcaption>{label}</figcaption></figure>;
+        })}</div>
+      </section>}
       {admin && row.unchecked_repair && <div className="notice-box">
         <strong>Repair photos were submitted without a passing photo check.</strong>
         <p>If the photos do not match, reopen the complaint for new evidence. This will notify the reporter.</p>
@@ -141,7 +168,7 @@ export function IssueDetail({id, admin, onClose, readOnly = false}: {id: string;
         setBusy(true); setError("");
         try {setComparison(await api<Comparison>(`/complaints/${id}/comparison`));}
         catch (error) {setError(err(error));} finally {setBusy(false);}
-      }}>Compare before and after</Button>}
+      }}>{busy ? "Checking evidence…" : "Analyse repair photos"}</Button>}
       {comparison && <div className="notice-box"><strong>{comparison.comparison.replaceAll("_", " ")}</strong>
         <p>{[...comparison.observations, ...comparison.limitations].join(" ")}</p></div>}
       <h3 className="timeline-heading">Complaint timeline</h3>

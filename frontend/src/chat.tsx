@@ -2,7 +2,7 @@ import { lazy, Suspense } from "react";
 import { useLayoutEffect, useEffect, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
-import { CircleUserRound, Upload,  ArrowRight, ArrowUp, AudioLines, Check, FileImage, LocateFixed, MapPin, MessageSquareText,
+import { CircleUserRound, Upload,  ArrowRight, ArrowUp, AudioLines, Check, LocateFixed, MapPin, MessageSquareText,
   Mic, Paperclip, ShieldCheck, Sparkles, Square, X } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { api, categories, err, send, upload, type Page, type Notice, type ProviderInfo, type Account, type Invitation, type Media, type Message, type Place, type Pin, type Preview } from "./api";
@@ -45,41 +45,18 @@ function LocationPicker({value, onSave, onClose}: {value: Place | null; onSave: 
   </Dialog>;
 }
 
-function Welcome({speech}: {speech: boolean}) {
-  const greetings = [
-    "Hi, I am JanSetu, your assistant for all your queries and reports.",
-    speech ? "You can use the mic to speak in your native language." : "Type a question or attach a photo to report a local issue.",
-  ];
-  const [count, setCount] = useState(0);
-  const total = greetings[0].length + greetings[1].length;
-  useEffect(() => {
-    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let timer: number;
-    let position = 0;
-    function advance() {
-      if (motion.matches) position = total;
-      else position++;
-      setCount(position);
-      if (position < total) timer = window.setTimeout(advance, position === greetings[0].length ? 450 : 32);
-    }
-    advance();
-    return () => window.clearTimeout(timer);
-  }, [total]);
-
-  return <>{greetings.map((line, i) => {
-    const length = count - (i ? greetings[0].length : 0);
-    return length > 0 && <div key={line} className="message intro">
-      <span className="assistant-logo small"/>
-      <div className="bubble"><span className="sr-only">{line}</span>
-        <span aria-hidden="true" className={length < line.length ? "typing" : ""}>{line.slice(0, length)}</span>
-      </div>
-    </div>;
-  })}</>;
+function Welcome({name, speech}: {name: string; speech: boolean}) {
+  return <div className="message assistant">
+    <span className="assistant-logo small"/>
+    <div className="bubble">Hi, {name}. What would you like to report?
+      <p>{speech ? "Type a message, attach a photo, or speak in your preferred language." : "Describe a local issue or attach a photo to get started."}</p>
+    </div>
+  </div>;
 }
 
 function WaitingDots({label}: {label: string}) {
-  return <span className="bubble thinking" role="status" aria-label={label}>
-    <i/><i/><i/>
+  return <span className="bubble thinking" role="status">
+    <span>{label}</span><span className="waiting-dots" aria-hidden="true"><i/><i/><i/></span>
   </span>;
 }
 
@@ -154,11 +131,11 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   const issue = params.get("issue");
   const invite = params.get("verify");
   const admin = user.role === "admin";
+  const briefing = useQuery({queryKey: ["issues", "summary"], queryFn: () => api<Record<string, number>>("/complaint-summary"), enabled: admin});
   const history = useQuery({queryKey: ["chat", threadId], queryFn: () => api<History>("/chat" + query)});
   const invitations = useQuery({queryKey: ["verification"], queryFn: () => api<Invitation[]>("/verification"), enabled: !!invite});
   const updates = useQuery({queryKey: ["notifications", 1],
     queryFn: () => api<Page<Notice> & {unread: number}>("/notifications?page=1"), refetchInterval: 30000});
-  const [languageOpen, setLanguageOpen] = useState(false);
   const [text, setText] = draft.text;
   const [media, setMedia] = draft.media;
   const [transcripts, setTranscripts] = draft.transcripts;
@@ -170,10 +147,11 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   const [progress, setProgress] = draft.progress;
   const [failed, setFailed] = draft.failed;
   const [announcement, setAnnouncement] = useState("");
+  const [activity, setActivity] = useState("");
   const services = useQuery({queryKey: ["providerInfo"], queryFn: () => api<ProviderInfo>("/me/providers")});
   const speech = services.data?.routes.asr[0];
   const [seconds, setSeconds] = useState(0);
-  const [bytes, setBytes] = useState(0);
+
   const maxBytes = (services.data?.audio_mb || 1) * 1024 * 1024;
   const [recording, setRecording] = useState(false);
   const [pendingAudio, setPendingAudio] = draft.pendingAudio;
@@ -227,7 +205,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   )).map(n => {
     const help = n.target === "verification" ? " Attach a current photo and reply “fixed” or “still broken”." :
       n.message.includes("submitted resolution evidence") ? " Reply “fixed”, “still broken”, or “request community verification”." : "";
-    return {role: "assistant", at: n.at, text: n.message + (n.message.includes(n.complaint_id) ? "" : " · " + n.complaint_id) + help};
+    return {role: "assistant", at: n.at, action: n.target === "verification" && n.invitation ? {label: "Review invitation", verify: n.invitation} : n.target === "complaint" ? {label: "Open complaint", issue: n.complaint_id} : undefined, text: n.message + (n.message.includes(n.complaint_id) ? "" : " · " + n.complaint_id) + help};
   });
   const thread = [...messages, ...notices].sort((a,b) => Date.parse(a.at) - Date.parse(b.at));
   const greeting = user.name.split(" ")[0];
@@ -236,7 +214,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   useLayoutEffect(() => {
     const panel = bottom.current?.parentElement;
     if (panel && followLatest.current) panel.scrollTop = panel.scrollHeight;
-  }, [messages.length, busy, slowTurn, turnError, notices[0]?.at, history.isPending, invite, invitations.data]);
+  }, [messages.length, busy, slowTurn, turnError, uploading, progress, notices[0]?.at, history.isPending, invite, invitations.data]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -248,15 +226,15 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
 
   async function addFiles(files: FileList | File[] | null) {
     if (!files?.length || uploading || busy) return;
+    followLatest.current = true;
     const selected = Array.from(files).slice(0, Math.max(0, 8 - media.length));
-    setError(selected.length < files.length ? "Eight files maximum. Skipped: " +
-      Array.from(files).slice(selected.length).map(file => file.name).join(", ") : "");
+    setError(selected.length < files.length ? "You can attach up to eight files per message." : "");
     setUploading(true);
     setFailed([]);
     const photos: Media[] = [];
     try {
       for (const file of selected) {
-        setProgress("Uploading " + file.name);
+        setProgress("Uploading evidence");
         let item: Media;
         try { item = await upload(file); }
         catch (reason) {
@@ -269,10 +247,10 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
         try {
           if (item.mime.startsWith("image/")) {
             if (admin) continue;
-            setProgress("Analysing " + file.name);
+            setProgress("Analysing photo evidence");
             await send(`/media/${item.id}/observe`, {});
           } else if (speech) {
-            setProgress("Transcribing " + file.name);
+            setProgress("Transcribing audio evidence");
             const body = new FormData();
             body.append("media_id", item.id);
             body.append("language", language);
@@ -280,7 +258,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
             setText(current => [current.trimEnd(), result.text.trim()].filter(Boolean).join(" "));
             setTranscripts(current => ({...current, [item.id]: result}));
           } else setError("Audio attached without a transcript. Type a description or ask your administrator to configure speech.");
-        } catch (reason) { setError(item.name + " attached. " + err(reason) + " Remove and reattach to retry."); }
+        } catch { setError("Evidence was attached. If analysis failed, you can retry or add a written description."); }
       }
     } finally { setUploading(false); setProgress(""); }
     if (!photos.length) return;
@@ -328,9 +306,8 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   async function microphone() {
     if (recording) return stopRecording();
     if (requestingMic.current || pendingAudio || busy) return;
-    if (!speech || services.error) return setError("Set up speech in Developer Tools or type your message.");
+    if (!speech || services.error) return setError("Voice input is unavailable. You can still type your message.");
     setSeconds(0);
-    setBytes(0);
     if (!navigator.mediaDevices || typeof MediaRecorder === "undefined") {
       return setError("This browser does not support microphone recording.");
     }
@@ -353,7 +330,6 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
         if (!e.data.size) return;
         parts.push(e.data);
         size += e.data.size;
-        setBytes(size);
         if (size >= maxBytes * .93 && current.state === "recording") current.stop();
       };
       current.onstop = async () => {
@@ -397,6 +373,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
     setAnnouncement("");
     if (!outgoing && !outgoingMedia.length && !outgoingPlace && !options.text_only && !options.restart) return;
     followLatest.current = true;
+    setActivity(activeInvitation ? "Checking your verification" : admin ? "Checking department records" : latestPreview && /^(?:yes|submit|approve)/i.test(outgoing) ? "Checking similar reports and submitting your complaint" : latestPreview ? "Processing your response" : "Reviewing your message and routing details");
     setBusy(true); setOptimistic(outgoing || (media.length ? "Shared evidence" : options.text_only ? "Continue with text only" : options.restart ? "Start a new report" : ""));
     setError("");
     try {
@@ -418,6 +395,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
 
   async function approve(preview: Preview) {
     followLatest.current = true;
+    setActivity("Checking similar reports and submitting your complaint");
     setBusy(true); setError("");
     try {
       const reply = await send<Message>("/chat/approve" + query, {draft_id: preview.id, approved: true, public: !!disclose[preview.id],
@@ -463,11 +441,13 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
       }}>
         <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
         <QueryState query={history}/>
-        {!admin && !messages.length && history.data && !history.error && !busy && !services.isPending && <Welcome speech={!!speech}/>}
+        {!admin && !messages.length && history.data && !history.error && !busy && !services.isPending && <Welcome name={greeting} speech={!!speech}/>}
         {admin && !messages.length && !history.isPending && <div className="message assistant">
           <span className="assistant-logo small"/>
           <div className="message-content">
-            <div className="bubble">How can I help, {greeting}?</div>
+            <div className="bubble">Hi, {greeting}.
+              {briefing.data && <p>{briefing.data.NotResolved + briefing.data.WorkInProgress} active · {briefing.data.AdminVerified} awaiting verification</p>}
+            </div>
             <div className="suggestions">{adminPrompts.map(({icon: Icon, text, prompt}) =>
               <button key={text} onClick={() => turn(prompt)} disabled={busy}><Icon size={17}/>{text}<ArrowRight size={14}/></button>)}</div>
           </div>
@@ -481,22 +461,24 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
               <div className="bubble">{!preview && (message.text || (message.media_ids?.length ? "Shared evidence" : "Shared location"))}
                 {!!message.media_ids?.length && <small><Paperclip size={13}/> {message.media_ids.length} attachment{message.media_ids.length === 1 ? "" : "s"}</small>}
               {preview && <article className="preview">
-                <h3><ShieldCheck size={19}/> {pending ? "Here's your complaint preview." : "Complaint preview"}</h3>
+                <h3><ShieldCheck size={19}/> Complaint preview</h3>
                 <p>{preview.description}</p>
                 <dl><div><dt>Location</dt><dd>{(pending && place?.label) || preview.location}</dd></div><div><dt>Department</dt><dd>{preview.department}</dd></div>
                 {preview.evidence_count > 0 && <div><dt>Evidence</dt><dd>{preview.evidence_count} {preview.evidence_count === 1 ? "file" : "files"}</dd></div>}</dl>
                 {pending && <>
-                  <p className="approval-question">Shall I submit it for you?</p>
                   <label className="check"><input type="checkbox" checked={!!disclose[preview.id]}
                     onChange={e => setDisclose(current => ({...current, [preview.id]: e.target.checked}))}/> Show the approximate issue on the public map</label>
                   {disclose[preview.id] && <><Button type="button" variant="outline" onClick={() => setPinDraft({id: preview.id})}>Choose public map pin</Button>
                     {pinDraft?.id === preview.id && <Suspense fallback={<p>Loading map…</p>}><PinMap issues={[]} compact
                       selectedPin={pinDraft.pin} onPick={pin => setPinDraft({id: preview.id, pin})}/></Suspense>}</>}
-                   <Button disabled={busy || (!!disclose[preview.id] && !preview.has_coordinates && !(place?.lat !== null && place?.lng !== null) &&
+                   <Button disabled={busy || (!!disclose[preview.id] && !preview.has_coordinates && !(place && place.lat !== null && place.lng !== null) &&
                     !(pinDraft?.id === preview.id && pinDraft.pin))} onClick={() => approve(preview)}><Check size={16}/>Approve and submit</Button></>}
               </article>}</div>
               {message.needs === "location" && message === messages.at(-1) && <Button className="share-location" disabled={busy} onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
               {message.needs === "consistency" && message === messages.at(-1) && <Button variant="outline" disabled={busy} onClick={() => turn(text, {text_only: true})}>Continue with text only</Button>}
+              {message.action && <Button variant="outline" asChild><Link to={`?${new URLSearchParams({
+                thread: threadId, ...(message.action.verify ? {verify: message.action.verify} : {issue: message.action.issue!}),
+              })}`}>{message.action.label}<ArrowRight size={16}/></Link></Button>}
               {!message.submitted && !!message.items?.length && <div className="chat-issues">{message.items.map(item =>
                 <Link to={`?${new URLSearchParams({...Object.fromEntries(params), issue:item.id})}`} key={item.id}><span>{item.title || item.id}<small>{item.id} · {item.department}{admin && item.priority != null ? " · Priority " + item.priority : ""}</small></span>
                   <StatusTag status={item.status}/></Link>)}</div>}
@@ -510,9 +492,9 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
             {activeInvitation.photos.map(id => <a key={id} href={"/api/media/" + id} target="_blank" rel="noreferrer">View repair photo </a>)}
             <button type="button" className="text-link" onClick={dismiss}>Cancel</button></div></div>}
         {optimistic && <div className="message user"><div className="bubble">{optimistic}</div><UserAvatar/></div>}
-        {busy && <div className="message assistant"><span className="assistant-logo small"><Sparkles size={17}/></span>
+        {(busy || uploading) && <div className="message assistant"><span className="assistant-logo small"><Sparkles size={17}/></span>
           {slowTurn ? <div className="bubble" role="status">This is taking longer than usual. I’m still waiting for a response.</div>
-            : <WaitingDots label="JanSetu is preparing a reply"/>}</div>}
+            : <WaitingDots label={uploading ? progress || "Preparing evidence" : activity || "JanSetu is preparing a reply"}/>}</div>}
         {turnError && <div className="message assistant"><span className="assistant-logo small"/>
           <div className="bubble" role="alert">{turnError}</div></div>}
         <div ref={bottom}/>
@@ -520,8 +502,8 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
       <form className="composer" onSubmit={(e: FormEvent) => {e.preventDefault(); void turn();}}>
         {(recording || pendingAudio) && <div className="voice-card">
           <span className="assistant-logo small"/>
-          <div>{recording ? <>{seconds}s · {Math.ceil(bytes / 1024)} KB / {services.data?.audio_mb} MB
-            <small>Stop sends audio to {speech?.provider} for transcription. JanSetu does not save this clip.</small>
+          <div>{recording ? <>Recording · {seconds}s <span className="recording-wave" aria-hidden="true"><i/><i/><i/><i/><i/></span>
+            <small>Stop to transcribe. You can edit the text before sending.</small>
             <button type="button" className="text-link" onClick={cancelRecording}>Cancel recording</button>
           </> : "Transcribing audio"}</div>
           {recording
@@ -531,14 +513,13 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
             : <WaitingDots label="Preparing transcript"/>}
         </div>}
         <Fault message={error} onDismiss={() => setError("")}/>
-        {uploading && <small role="status">{progress}</small>}
-        {!!failed.length && <div className="upload-errors">Failed: {failed.map(file => file.name).join(", ")}
+        {!!failed.length && <div className="upload-errors">{failed.length} {failed.length === 1 ? "attachment failed" : "attachments failed"}
           <button type="button" disabled={busy || uploading} onClick={() => addFiles(failed)}>Retry</button>
           <button type="button" onClick={() => setFailed([])}>Dismiss</button></div>}
         {text.length >= 3800 && <small role="status">{text.length}/4000 {text.length > 4000 && "Shorten the message before sending."}</small>}
-        {(media.length > 0 || place) && <div className="attachments">{media.map(item =>
-          <span key={item.id}>{item.mime.startsWith("image/") ? <FileImage size={15}/> : <AudioLines size={15}/>}
-            {item.name}<button type="button" aria-label={`Remove ${item.name}`} disabled={busy || uploading} onClick={() => removeFile(item)}><X size={13}/></button></span>)}
+        {(media.length > 0 || place) && <div className="attachments">{media.map((item, index) =>
+          <span key={item.id}>{item.mime.startsWith("image/") ? <img src={`/api/media/${item.id}`} alt=""/> : <AudioLines size={15}/>}
+            {item.mime.startsWith("image/") ? "Photo" : "Audio"} {index + 1}<button type="button" aria-label={`Remove attachment ${index + 1}`} disabled={busy || uploading} onClick={() => removeFile(item)}><X size={13}/></button></span>)}
           {place && <span><MapPin size={15}/>{place.label}<button type="button" aria-label="Remove location" disabled={busy} onClick={() => setPlace(null)}><X size={13}/></button></span>}
         </div>}
         <div className="composer-left">
@@ -553,17 +534,15 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
         <div className="composer-actions">
           <div>
               <Button type="button" variant="ghost" aria-label={recording ? "Stop recording" : "Record voice"} className={recording ? "recording" : ""}
-                title={speech ? "Dictate with " + speech.provider : "Speech provider required"} disabled={busy || uploading || pendingAudio || services.isPending} onClick={microphone}>{recording ? <Square size={14} fill="currentColor"/> : <Mic size={19}/>}</Button>
-              <div className="speech-choice" onBlur={e => {if (!e.currentTarget.contains(e.relatedTarget)) setLanguageOpen(false);}}
-                onKeyDown={e => {if (e.key === "Escape") setLanguageOpen(false);}}>
-                <span>{language ? new Intl.DisplayNames(["en"], {type:"language"}).of(language) : "Auto"}</span>
-                <button type="button" aria-label="Speech language" aria-expanded={languageOpen} disabled={recording || !!pendingAudio}
-                  onClick={() => setLanguageOpen(!languageOpen)}>▾</button>
-                {languageOpen && <div className="speech-options">{["", ...(user.languages || [])].map(code =>
-                  <button type="button" key={code} aria-pressed={code === language} onClick={() => {
-                    setLanguage(code); localStorage.setItem("amal-language", code); setLanguageOpen(false);
-                  }}>{code ? new Intl.DisplayNames(["en"], {type:"language"}).of(code) : "Auto-detect"}</button>)}</div>}
-              </div>
+                title={speech ? "Dictate a message" : "Voice input is unavailable"} disabled={busy || uploading || pendingAudio || services.isPending} onClick={microphone}>{recording ? <Square size={14} fill="currentColor"/> : <Mic size={19}/>}</Button>
+              <select aria-label="Speech language" value={language} disabled={recording || !!pendingAudio}
+                onChange={event => {
+                  setLanguage(event.target.value);
+                  localStorage.setItem("amal-language", event.target.value);
+                }}>
+                <option value="">Auto</option>
+                {user.languages?.map(code => <option value={code} key={code}>{new Intl.DisplayNames(["en"], {type:"language"}).of(code)}</option>)}
+              </select>
           </div>
           <Button type="submit" disabled={!sendReady} aria-label="Send message"><ArrowUp size={19}/></Button>
         </div>
