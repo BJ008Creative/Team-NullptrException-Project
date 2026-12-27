@@ -280,7 +280,7 @@
   .shell .intro .bubble { width:min(224px, calc(100% - 42px)); }
 }
 .shell .sidebar > .sidebar-toggle { width:100%; margin:0; min-height:40px; display:grid; place-items:center; }
-.shell:not(.collapsed) .sidebar > .sidebar-toggle { justify-items:center; padding-left:0; }
+.shell:not(.collapsed) .sidebar > .sidebar-toggle { justify-items:start; padding-left:12px; }
 .shell .verification-grid { grid-template-columns:minmax(0,1fr); }
 .shell :is(.verification-grid,.map-panel) { margin-block:18px; }
 .verification-grid .stack { grid-template-columns:minmax(0,1fr); gap:18px; }
