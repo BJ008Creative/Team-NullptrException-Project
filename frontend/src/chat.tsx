@@ -444,18 +444,20 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
             {item.name}<button type="button" aria-label={`Remove ${item.name}`} disabled={busy || uploading} onClick={() => removeFile(item)}><X size={13}/></button></span>)}
           {place && <span><MapPin size={15}/>{place.label}<button type="button" aria-label="Remove location" disabled={busy} onClick={() => setPlace(null)}><X size={13}/></button></span>}
         </div>}
-        <textarea ref={composer} rows={2} readOnly={busy} aria-invalid={text.length > 4000} value={text} onChange={e => setText(e.target.value)}
+        {!admin && <div className="composer-left">
+          <input type="file" ref={inputFile} accept="image/jpeg,image/png,image/webp,audio/*" multiple hidden
+            onChange={e => {void addFiles(e.target.files); e.target.value = "";}}/>
+          <Button type="button" variant="ghost" aria-label="Attach photo or audio" title="Attach photo or audio" disabled={busy || uploading || recording || !!pendingAudio} onClick={() => inputFile.current?.click()}><Upload size={17}/></Button>
+          <Button type="button" variant="ghost" aria-label="Share location" title="Share location" onClick={() => setPicker(true)}><MapPin size={17}/></Button>
+        </div>}
+        <textarea ref={composer} rows={1} readOnly={busy} aria-invalid={text.length > 4000} value={text} onChange={e => setText(e.target.value)}
           onKeyDown={e => {if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && sendReady) {e.preventDefault(); void turn();}}}
           aria-label="Message" placeholder={admin ? "Ask about a complaint or department work…" : "Type or Speak out your query"}/>
         <div className="composer-actions">
           <div>
-            <input type="file" ref={inputFile} accept="image/jpeg,image/png,image/webp,audio/*" multiple hidden
-              onChange={e => {void addFiles(e.target.files); e.target.value = "";}}/>
             {!admin && <>
-              <Button type="button" variant="ghost" aria-label="Attach photo or audio" title="Attach photo or audio" disabled={busy || uploading || recording || !!pendingAudio} onClick={() => inputFile.current?.click()}><Upload size={17}/></Button>
               <Button type="button" variant="ghost" aria-label={recording ? "Stop recording" : "Record voice"} className={recording ? "recording" : ""}
                 title={speech ? "Dictate with " + speech.provider : "Speech provider required"} disabled={busy || uploading || pendingAudio || services.isPending} onClick={microphone}>{recording ? <Square size={14} fill="currentColor"/> : <Mic size={19}/>}</Button>
-              <Button type="button" variant="ghost" aria-label="Share location" onClick={() => setPicker(true)}><MapPin size={17}/></Button>
               <div className="speech-choice" onBlur={e => {if (!e.currentTarget.contains(e.relatedTarget)) setLanguageOpen(false);}}
                 onKeyDown={e => {if (e.key === "Escape") setLanguageOpen(false);}}>
                 <span>{language ? new Intl.DisplayNames(["en"], {type:"language"}).of(language) : "Auto"}</span>
