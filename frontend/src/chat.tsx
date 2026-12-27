@@ -1,5 +1,5 @@
 import { lazy, Suspense } from "react";
-import { useLayoutEffect, useEffect, useRef, useState, type FormEvent } from "react";
+import { useLayoutEffect, useEffect, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { CircleUserRound, Upload,  ArrowRight, ArrowUp, AudioLines, Check, FileImage, LocateFixed, MapPin, MessageSquareText,
@@ -90,6 +90,48 @@ function UserAvatar() {
 type Transcript = {id: string; text: string};
 type History = {messages: Message[]; pending: boolean};
 
+const CLIPBOARD_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
+
+function clipboardImageType(type: string) {
+  const normalized = type.toLowerCase().split(";", 1)[0];
+  return normalized === "image/jpg" ? "image/jpeg" : normalized;
+}
+
+function clipboardImageName(file: File, type: string, index: number) {
+  const name = file.name.trim();
+  if (name && !/^(?:blob|image|pasted[-_ ]?image)(?:\.[a-z0-9]+)?$/i.test(name)) return name;
+  const extension = type.split("/")[1] === "jpeg" ? "jpg" : type.split("/")[1];
+  return `pasted-image-${Date.now()}${index ? `-${index + 1}` : ""}.${extension}`;
+}
+
+function clipboardImages(event: ReactClipboardEvent<HTMLTextAreaElement>) {
+  const data = event.clipboardData;
+  if (!data) return {files: [] as File[], unsupported: false};
+  const candidates: File[] = [];
+  let unsupported = false;
+  const add = (file: File | null, declaredType = "") => {
+    if (!file) return;
+    const type = clipboardImageType(file.type || declaredType);
+    if (!type.startsWith("image/")) return;
+    if (!CLIPBOARD_IMAGE_TYPES.has(type)) {
+      unsupported = true;
+      return;
+    }
+    const copy = new File([file], clipboardImageName(file, type, candidates.length), {
+      type,
+      lastModified: file.lastModified || Date.now(),
+    });
+    const duplicate = candidates.some(item => item.size === copy.size && item.type === copy.type && item.name === copy.name);
+    if (!duplicate) candidates.push(copy);
+  };
+  for (const item of Array.from(data.items)) {
+    if (item.kind === "file") add(item.getAsFile(), item.type);
+    else if (item.type.startsWith("image/")) unsupported = true;
+  }
+  for (const file of Array.from(data.files)) add(file);
+  return {files: candidates, unsupported};
+}
+
 // Each mounted chat has its own attachment and recording state.
 function useChatDraft() {
   return {
@@ -140,6 +182,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
   const inputFile = useRef<HTMLInputElement>(null);
   const stream = useRef<MediaStream | null>(null);
   const record = useRef<MediaRecorder | null>(null);
+  const handledPastes = useRef(new WeakSet<Event>());
   useEffect(() => {
     if (!recording) return;
     const interval = window.setInterval(() => setSeconds(value => value + 1), 1000);
@@ -228,6 +271,16 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
         } catch (reason) { setError(item.name + " attached. " + err(reason) + " Remove and reattach to retry."); }
       }
     } finally { setUploading(false); setProgress(""); }
+  }
+
+  async function paste(event: ReactClipboardEvent<HTMLTextAreaElement>) {
+    // React may replay a native event in development. Guard the event itself,
+    // while leaving the browser's normal text paste untouched.
+    if (handledPastes.current.has(event.nativeEvent)) return;
+    handledPastes.current.add(event.nativeEvent);
+    const result = clipboardImages(event);
+    if (result.files.length) await addFiles(result.files);
+    if (result.unsupported) setError("Pasted image format is not supported. Use PNG, JPEG, or WebP.");
   }
 
   function removeFile(item: Media) {
@@ -450,7 +503,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
           <Button type="button" variant="ghost" aria-label="Attach photo or audio" title="Attach photo or audio" disabled={busy || uploading || recording || !!pendingAudio} onClick={() => inputFile.current?.click()}><Upload size={17}/></Button>
           <Button type="button" variant="ghost" aria-label="Share location" title="Share location" onClick={() => setPicker(true)}><MapPin size={17}/></Button>
         </div>}
-        <textarea ref={composer} rows={1} readOnly={busy} aria-invalid={text.length > 4000} value={text} onChange={e => setText(e.target.value)}
+        <textarea ref={composer} rows={1} readOnly={busy} aria-invalid={text.length > 4000} value={text} onChange={e => setText(e.target.value)} onPaste={paste}
           onKeyDown={e => {if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && sendReady) {e.preventDefault(); void turn();}}}
           aria-label="Message" placeholder={admin ? "Ask about a complaint or department work…" : "Type or Speak out your query"}/>
         <div className="composer-actions">
