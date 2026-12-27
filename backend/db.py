@@ -14,7 +14,15 @@ ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")
 DEMO = os.getenv("APP_MODE", "production") == "demo"
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql+psycopg://civic:civic-local@127.0.0.1/civic")
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+SERVERLESS = os.getenv("VERCEL") == "1"
+if SERVERLESS:
+    if not os.getenv("DATABASE_URL"):
+        raise RuntimeError("Connect a Postgres database to the Vercel project.")
+    DATABASE_URL = DATABASE_URL.replace("postgresql://", "postgresql+psycopg://", 1)
+engine = create_engine(DATABASE_URL, pool_pre_ping=True, **(
+    {"pool_size": 3, "max_overflow": 5, "connect_args": {"prepare_threshold": None}}
+    if SERVERLESS and DATABASE_URL.startswith("postgresql+psycopg:") else {}
+))
 if engine.dialect.name == "sqlite":
     @event.listens_for(engine, "connect")
     def sqlite_constraints(connection, _):
@@ -45,6 +53,12 @@ class User(Base):
     password: Mapped[str] = mapped_column(Text)
     role: Mapped[str] = mapped_column(String(12), default="citizen")
     developer: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class AdminInviteUse(Base):
+    __tablename__ = "admin_invite_uses"
+    digest: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), unique=True)
 
 
 class LoginSession(Base):
@@ -116,6 +130,12 @@ class Media(Base):
     name: Mapped[str] = mapped_column(String(250))
     size: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+
+
+class MediaPayload(Base):
+    __tablename__ = "media_payloads"
+    media_id: Mapped[str] = mapped_column(ForeignKey("media_objects.id", ondelete="CASCADE"), primary_key=True)
+    data: Mapped[bytes] = mapped_column(LargeBinary)
 
 
 class Evidence(Base):
@@ -225,6 +245,16 @@ class Conversation(Base):
     id: Mapped[str] = mapped_column(ForeignKey("users.id"), primary_key=True)
     messages: Mapped[list] = mapped_column(JSON, default=list)
     pending: Mapped[dict | None] = mapped_column(JSON)
+
+
+class ChatThread(Base):
+    __tablename__ = "chat_threads"
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=uid)
+    owner_id: Mapped[str] = mapped_column(ForeignKey("users.id"), index=True)
+    title: Mapped[str] = mapped_column(String(100), default="")
+    messages: Mapped[list] = mapped_column(JSON, default=list)
+    pending: Mapped[dict | None] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now, onupdate=now)
 
 
 class Draft(Base):

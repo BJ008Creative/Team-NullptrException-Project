@@ -9,7 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import func, select, text
 
 from .db import (
-    ROOT, Audit, Complaint, Content, Draft, Evidence, Link, Media, Membership,
+    ROOT, SERVERLESS, MediaPayload, Session, Audit, Complaint, Content, Draft, Evidence, Link, Media, Membership,
     Notification, Preference, ProviderSetting, Report, Reporter, Timeline,
     Verification, engine, now,
 )
@@ -24,7 +24,7 @@ DEPARTMENTS = {
 DEFAULTS = {
     "consistency": .68, "priority_threshold": 75, "verification_km": 3,
     "verification_hours": 72, "sla_hours": 72, "image_mb": 5, "audio_mb": 15,
-    "languages": "en,hi,es,fr,ta,te,kn,bn,ml,mr",
+    "languages": "en,hi,ta,te,kn,bn,ml,mr,gu,pa,ur",
 }
 MEDIA_ROOT = ROOT / os.getenv("MEDIA_DIRECTORY", "var/media")
 TERM = re.compile(r"[a-z]{3,}", re.I)
@@ -35,9 +35,30 @@ def bad(message, code=400):
     raise HTTPException(code, message)
 
 
+SPEECH_LANGUAGES = {"en": "english", "hi": "hindi", "bn": "bengali", "ta": "tamil", "te": "telugu",
+                    "kn": "kannada", "ml": "malayalam", "mr": "marathi", "gu": "gujarati",
+                    "pa": "punjabi", "ur": "urdu", "as": "assamese", "sa": "sanskrit", "ne": "nepali",
+                    "sd": "sindhi", "or": "odia"}
+
+
+def media_bytes(media):
+    if not SERVERLESS:
+        return (MEDIA_ROOT / media.id).read_bytes()
+    with Session() as db:
+        payload = db.get(MediaPayload, media.id)
+        if not payload:
+            bad("Media not found.", 404)
+        return payload.data
+
+
 def config(db):
     row = db.get(ProviderSetting, "general")
-    return DEFAULTS | (row.data if row else {})
+    settings = DEFAULTS | (row.data if row else {})
+    settings["languages"] = ",".join(code for code in settings["languages"].split(",") if code in SPEECH_LANGUAGES) or DEFAULTS["languages"]
+    if SERVERLESS:
+        for cap in ("audio_mb", "image_mb"):
+            settings[cap] = min(settings[cap], 4)
+    return settings
 
 
 def require(user, role):
