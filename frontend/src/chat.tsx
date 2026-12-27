@@ -121,14 +121,17 @@ function clipboardImages(event: ReactClipboardEvent<HTMLTextAreaElement>) {
       type,
       lastModified: file.lastModified || Date.now(),
     });
-    const duplicate = candidates.some(item => item.size === copy.size && item.type === copy.type && item.name === copy.name);
-    if (!duplicate) candidates.push(copy);
+    candidates.push(copy);
   };
   for (const item of Array.from(data.items)) {
     if (item.kind === "file") add(item.getAsFile(), item.type);
     else if (item.type.startsWith("image/")) unsupported = true;
   }
-  for (const file of Array.from(data.files)) add(file);
+  // Browsers usually expose the same files in both collections. Generated
+  // screenshot names cannot be used to identify duplicates.
+  if (!candidates.length) {
+    for (const file of Array.from(data.files)) add(file);
+  }
   return {files: candidates, unsupported};
 }
 

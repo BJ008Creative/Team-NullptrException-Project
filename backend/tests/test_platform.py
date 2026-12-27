@@ -197,6 +197,7 @@ def test_contradictory_lighting_report_requires_clarification(client, login):
 
 def test_abandoned_draft_media_is_cleaned_but_submitted_media_is_retained(client, login, monkeypatch):
     from datetime import timedelta
+    from backend.db import MediaPayload
 
     monkeypatch.setenv("DRAFT_MEDIA_RETENTION_HOURS", "1")
     login("citizen")
@@ -211,6 +212,7 @@ def test_abandoned_draft_media_is_cleaned_but_submitted_media_is_retained(client
         services.maintenance(db)
     with Session() as db:
         assert db.get(Media, abandoned_media) is None
+        assert db.get(MediaPayload, abandoned_media) is None
 
     active_media = photo(client, "active.png")
     with Session.begin() as db:

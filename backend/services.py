@@ -431,10 +431,7 @@ def cleanup_abandoned_media(db):
             continue
         for content in db.scalars(select(Content).where(Content.media_id == media.id)).all():
             db.delete(content)
-        if SERVERLESS:
-            payload = db.get(MediaPayload, media.id)
-            if payload:
-                db.delete(payload)
-        else:
+        # The media_payloads foreign key cascades when the media row is removed.
+        if not SERVERLESS:
             (MEDIA_ROOT / media.id).unlink(missing_ok=True)
         db.delete(media)
