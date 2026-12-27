@@ -59,6 +59,7 @@ class Approval(Input):
     approved: Literal[True]
     public: bool = False
     pin: MapPin | None = None
+    place: Place | None = None
 
 
 class Action(Input):

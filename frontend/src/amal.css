@@ -279,7 +279,7 @@
   .shell .intro .bubble { width:min(224px, calc(100% - 42px)); }
 }
 .shell .sidebar > .sidebar-toggle { width:100%; margin:0; min-height:40px; display:grid; place-items:center; }
-.shell:not(.collapsed) .sidebar > .sidebar-toggle { justify-items:start; padding-left:12px; }
+.shell:not(.collapsed) .sidebar > .sidebar-toggle { justify-items:center; padding-left:0; }
 .shell .verification-grid { grid-template-columns:minmax(0,1fr); }
 .shell :is(.verification-grid,.map-panel) { margin-block:18px; }
 .verification-grid .stack { grid-template-columns:minmax(0,1fr); gap:18px; }
@@ -296,6 +296,14 @@
 .shell .composer .fault { display:flex; align-items:center; padding:10px 12px; margin:0; gap:12px; line-height:1.45; text-align:left; }
 .shell .composer .fault button { display:grid; place-items:center; padding:0; }
 .speech-choice { position:relative; display:flex; align-items:center; padding-left:10px; background:var(--forest); color:white; border-radius:24px; font-size:.8rem; }
+.composer-actions { justify-content:space-between; }
+.composer-actions > div:first-child { margin-right:auto; }
+.composer-actions > .primary,.composer-actions > button[type="submit"] { margin-left:auto; }
+.location-draft { display:flex; align-items:center; gap:7px; width:100%; padding:5px 7px; color:var(--forest); font-size:.78rem; border-top:1px solid #d8ede5; }
+.location-draft span { min-width:0; overflow-wrap:anywhere; }
+.location-draft button { margin-left:5px; }
+.location-draft button:last-child { margin-left:auto; }
+.chat-scroll .message.assistant:not(.intro) .bubble { background:transparent; border:0; box-shadow:none; padding:4px 0; }
 .resident .composer-actions .speech-choice > button { width:30px; font-size:1rem; }
 .speech-options { position:absolute; bottom:calc(100% + 10px); right:0; z-index:5; background:white; border:1px solid #a4c97a; padding:6px; border-radius:16px; box-shadow:0 6px 24px #223c1724; width:158px; max-height: min(38dvh,320px); overflow:auto; }
 .resident .composer-actions .speech-options button { display:block; width:100%; height:auto; padding:8px 12px; background:white; color:var(--forest); text-align:left; border-radius:10px; }

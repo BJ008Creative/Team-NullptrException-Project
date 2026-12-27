@@ -32,7 +32,7 @@ function LocationPicker({value, onSave, onClose}: {value: Place | null; onSave: 
       setFinding(false);
     }, failure => {setError(failure.message); setFinding(false);}, {timeout: 12000});
   }
-  return <Dialog title="Share issue location" onClose={onClose}>
+  return <Dialog title="Select issue location" onClose={onClose}>
     <form className="form" onSubmit={e => {e.preventDefault(); if (Boolean(lat) !== Boolean(lng)) {
         e.currentTarget.querySelectorAll<HTMLInputElement>("input[type=number]")[lat ? 1 : 0]?.focus();
         return setError("Enter both coordinates.");
@@ -40,7 +40,7 @@ function LocationPicker({value, onSave, onClose}: {value: Place | null; onSave: 
       onSave({label: label.trim(), lat: lat ? +lat : null, lng: lng ? +lng : null});}}>
       <label>Street or landmark<input required maxLength={250} value={label} onChange={e => setLabel(e.target.value)} placeholder="e.g. Oak Avenue near the library"/></label>
       <Button type="button" variant="outline" onClick={locate} disabled={finding}><LocateFixed size={16}/>{finding ? "Finding location…" : "Use current location"}</Button>
-      <Fault message={error} onDismiss={() => setError("")}/><Button type="submit">Attach location</Button>
+      <Fault message={error} onDismiss={() => setError("")}/><Button type="submit">Save location</Button>
     </form>
   </Dialog>;
 }
@@ -325,7 +325,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
     setAnnouncement("");
     if (!outgoing && !media.length && !place && !options.text_only && !options.restart) return;
     followLatest.current = true;
-    setBusy(true); setOptimistic(outgoing || (options.text_only ? "Continue with text only" : options.restart ? "Start a new report" : "Shared evidence"));
+    setBusy(true); setOptimistic(outgoing || (media.length ? "Shared evidence" : options.text_only ? "Continue with text only" : options.restart ? "Start a new report" : ""));
     setError("");
     try {
       const sharing = !!latestPreview && !!disclose[latestPreview];
@@ -344,14 +344,17 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
     followLatest.current = true;
     setBusy(true); setError("");
     try {
-      const reply = await send<Message>("/chat/approve" + query, {draft_id: preview.id, approved: true, public: !!disclose[preview.id], pin: disclose[preview.id] && pinDraft?.id === preview.id ? pinDraft.pin : undefined});
+      const reply = await send<Message>("/chat/approve" + query, {draft_id: preview.id, approved: true, public: !!disclose[preview.id],
+        pin: disclose[preview.id] && pinDraft?.id === preview.id ? pinDraft.pin : undefined, place: place || undefined});
       setAnnouncement(reply.text);
+      setPlace(null);
       await client.invalidateQueries();
     } catch (error) {setError(err(error));}
     finally {setBusy(false);}
   }
 
-  const sendReady = !!history.data && !history.error && text.length <= 4000 && !!(text.trim() || media.length || place) && !busy && !recording && !pendingAudio && !uploading;
+  const locationReplyReady = !!place && messages.at(-1)?.needs === "location";
+  const sendReady = !!history.data && !history.error && text.length <= 4000 && !!(text.trim() || media.length || locationReplyReady) && !busy && !recording && !pendingAudio && !uploading;
   const activeInvitation = invitations.data?.find(row => row.id === invite && row.state === "pending");
   const latestPreview = messages.at(-1)?.preview?.id;
   function dismiss() {
@@ -387,7 +390,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
                 {!!message.media_ids?.length && <small><Paperclip size={13}/> {message.media_ids.length} attachment{message.media_ids.length === 1 ? "" : "s"}</small>}</div>
               {preview && <article className="preview">
                 <h3><ShieldCheck size={19}/> Complaint preview</h3><p>{preview.description}</p>
-                <dl><div><dt>Location</dt><dd>{preview.location}</dd></div><div><dt>Department</dt><dd>{preview.department}</dd></div>
+                <dl><div><dt>Location</dt><dd>{place?.label || preview.location}</dd></div><div><dt>Department</dt><dd>{preview.department}</dd></div>
                 <div><dt>Evidence</dt><dd>{preview.evidence_count} file(s)</dd></div></dl>
                 {submitted ? <span className="text-success"><Check size={17}/> Submitted</span> :
                   message === messages.at(-1) && latestPreview === preview.id && <><label className="check"><input type="checkbox" checked={!!disclose[preview.id]}
@@ -395,7 +398,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
                   {disclose[preview.id] && <><Button type="button" variant="outline" onClick={() => setPinDraft({id: preview.id})}>Choose public map pin</Button>
                     {pinDraft?.id === preview.id && <Suspense fallback={<p>Loading map…</p>}><PinMap issues={[]} compact
                       selectedPin={pinDraft.pin} onPick={pin => setPinDraft({id: preview.id, pin})}/></Suspense>}</>}
-                  <Button disabled={busy || (!!disclose[preview.id] && !preview.has_coordinates &&
+                   <Button disabled={busy || (!!disclose[preview.id] && !preview.has_coordinates && !(place?.lat !== null && place?.lng !== null) &&
                     !(pinDraft?.id === preview.id && pinDraft.pin))} onClick={() => approve(preview)}><Check size={16}/>Approve and submit</Button></>}
               </article>}
               {message.needs === "location" && message === messages.at(-1) && <Button className="share-location" disabled={busy} onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
@@ -436,10 +439,13 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
           <button type="button" disabled={busy || uploading} onClick={() => addFiles(failed)}>Retry</button>
           <button type="button" onClick={() => setFailed([])}>Dismiss</button></div>}
         {text.length >= 3800 && <small role="status">{text.length}/4000 {text.length > 4000 && "Shorten the message before sending."}</small>}
-        {(media.length > 0 || place) && <div className="attachments">{media.map(item =>
+        {!!media.length && <div className="attachments">{media.map(item =>
           <span key={item.id}>{item.mime.startsWith("image/") ? <FileImage size={15}/> : <AudioLines size={15}/>}
             {item.name}<button type="button" aria-label={`Remove ${item.name}`} disabled={busy || uploading} onClick={() => removeFile(item)}><X size={13}/></button></span>)}
-          {place && <span><MapPin size={15}/>{place.label}<button type="button" aria-label="Remove location" disabled={busy} onClick={() => setPlace(null)}><X size={13}/></button></span>}
+        </div>}
+        {place && <div className="location-draft" aria-label="Selected complaint location"><MapPin size={15}/><span><strong>Location</strong> {place.label}</span>
+          <button type="button" className="text-link" disabled={busy} onClick={() => setPicker(true)}>Change</button>
+          <button type="button" className="text-link" aria-label="Remove location" disabled={busy} onClick={() => setPlace(null)}>Remove</button>
         </div>}
         <textarea ref={composer} rows={2} readOnly={busy} aria-invalid={text.length > 4000} value={text} onChange={e => setText(e.target.value)}
           onKeyDown={e => {if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && sendReady) {e.preventDefault(); void turn();}}}

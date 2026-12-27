@@ -629,10 +629,12 @@ def submit_preview(payload, db, user, label, thread):
     convo = conversation(db, user, True, thread)
     if draft.data.get("thread", "main") != thread:
         bad("This preview belongs to another chat.", 409)
+    replay = bool(draft.complaint_id)
+    if payload.place and not replay:
+        draft.data = {**draft.data, "location": payload.place.label, "lat": payload.place.lat, "lng": payload.place.lng}
     if not agent.usable_place({"label": draft.data["location"], "lat": draft.data.get("lat"),
                                "lng": draft.data.get("lng")}) and not draft.complaint_id:
         bad("Please add a street name or nearby landmark first.", 422)
-    replay = bool(draft.complaint_id)
     if not replay:
         data = {**draft.data, "public": payload.public}
         if payload.pin:

@@ -456,6 +456,8 @@ def persist_response(db, user, convo, text, response, media_ids=(), restart=Fals
     key = provenance(db, user, "response", "AI-generated", "text", response, parent=parent)
     if isinstance(convo, ChatThread) and not convo.title:
         convo.title = " ".join(text.split())[:80] or "Shared evidence"
-    convo.messages = [*convo.messages, message("user", text, media_ids=list(media_ids), content_id=parent, restart=restart),
-                      message("assistant", **response, content_id=key)]
+    user_message = message("user", text, media_ids=list(media_ids), content_id=parent, restart=restart)
+    # A location-only draft update is form state, not a chat message.
+    entries = [user_message] if text or media_ids or restart else []
+    convo.messages = [*convo.messages, *entries, message("assistant", **response, content_id=key)]
     return convo.messages[-1]
