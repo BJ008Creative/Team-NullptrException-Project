@@ -5,9 +5,9 @@ import { Link, useSearchParams } from "react-router-dom";
 import { CircleUserRound, Upload,  ArrowRight, ArrowUp, AudioLines, Check, FileImage, LocateFixed, MapPin, MessageSquareText,
   Mic, Paperclip, ShieldCheck, Sparkles, Square, X } from "lucide-react";
 import { Button } from "./components/ui/button";
-import { api, categories, err, send, upload, type ProviderInfo, type Account, type Invitation, type Issue, type Media, type Message, type Place, type Pin, type Preview } from "./api";
+import { api, categories, err, send, upload, type Page, type Notice, type ProviderInfo, type Account, type Invitation, type Issue, type Media, type Message, type Place, type Pin, type Preview } from "./api";
 import { Dialog, QueryState, Fault, IssueRows, SectionHead, StatusTag } from "./ui";
-import { IssueDetail, VerificationForm } from "./issues";
+import { IssueDetail } from "./issues";
 const PinMap = lazy(() => import("./issue-map"));
 
 const adminPrompts = [
@@ -90,26 +90,31 @@ function UserAvatar() {
 type Transcript = {id: string; text: string};
 type History = {messages: Message[]; pending: boolean};
 
-// Lives in the authenticated shell, not in persistent browser storage.
-export function useChatDraft() {
+// Each mounted chat has its own attachment and recording state.
+function useChatDraft() {
   return {
     text: useState(""), media: useState<Media[]>([]),
     transcripts: useState<Record<string, Transcript>>({}), place: useState<Place | null>(null),
     busy: useState(false), pendingAudio: useState(false), uploading: useState(false), error: useState(""),
-    optimistic: useState(""), firstTurn: useState<string | null>(null),
-    startOver: useState(false), failed: useState<File[]>([]), progress: useState(""),
+    optimistic: useState(""), failed: useState<File[]>([]), progress: useState(""),
   };
 }
 
-export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof useChatDraft>}) {
+export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
+  const draft = useChatDraft();
+  const query = "?thread=" + encodeURIComponent(threadId);
+  const [opened] = useState(Date.now);
   const client = useQueryClient();
   const [params, setParams] = useSearchParams();
   const issue = params.get("issue");
   const invite = params.get("verify");
   const admin = user.role === "admin";
   const departmentQueue = useQuery({queryKey: ["issues"], queryFn: () => api<Issue[]>("/complaints"), enabled: admin});
-  const history = useQuery({queryKey: ["chat"], queryFn: () => api<History>("/chat")});
+  const history = useQuery({queryKey: ["chat", threadId], queryFn: () => api<History>("/chat" + query)});
   const invitations = useQuery({queryKey: ["verification"], queryFn: () => api<Invitation[]>("/verification"), enabled: !!invite});
+  const updates = useQuery({queryKey: ["notifications", 1],
+    queryFn: () => api<Page<Notice> & {unread: number}>("/notifications?page=1"), refetchInterval: 30000});
+  const [languageOpen, setLanguageOpen] = useState(false);
   const [text, setText] = draft.text;
   const [media, setMedia] = draft.media;
   const [transcripts, setTranscripts] = draft.transcripts;
@@ -120,7 +125,6 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
   const [uploading, setUploading] = draft.uploading;
   const [progress, setProgress] = draft.progress;
   const [failed, setFailed] = draft.failed;
-  const [startOver, setStartOver] = draft.startOver;
   const [announcement, setAnnouncement] = useState("");
   const services = useQuery({queryKey: ["providerInfo"], queryFn: () => api<ProviderInfo>("/me/providers")});
   const speech = services.data?.routes.asr[0];
@@ -129,7 +133,7 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
   const maxBytes = (services.data?.audio_mb || 1) * 1024 * 1024;
   const [recording, setRecording] = useState(false);
   const [pendingAudio, setPendingAudio] = draft.pendingAudio;
-  const [language, setLanguage] = useState(() => localStorage.getItem("amal-language") || "");
+  const [language, setLanguage] = useState(() => user.languages?.find(code => code === localStorage.getItem("amal-language")) || "");
   const [pinDraft, setPinDraft] = useState<{id: string; pin?: Pin}>();
   const [disclose, setDisclose] = useState<Record<string, boolean>>({});
   const [optimistic, setOptimistic] = draft.optimistic;
@@ -165,24 +169,22 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
     observer.observe(field.parentElement!);
     return () => observer.disconnect();
   }, [text]);
-  // Keep saved reports accessible without filling the welcome screen on startup.
-  const [firstTurn, setFirstTurn] = draft.firstTurn;
-  const saved = history.data?.messages || [];
-  const boundary = saved.reduce((last, row, index) => row.restart ? index : last, 0);
-  const openPreview = saved.slice(boundary).some(row => row.preview && !saved.some(m => m.submitted === row.preview?.id));
-  const resume = admin || params.has("history") || (!firstTurn && !startOver && (history.data?.pending || openPreview));
-  const messages = params.has("history") || admin ? saved : resume ? saved.slice(boundary) : firstTurn ? saved.filter(row => row.at >= firstTurn) : [];
+  const messages = history.data?.messages || [];
+  const notices: Message[] = (updates.data?.items || []).filter(n => !n.read && (threadId === "main" || Date.parse(n.at) >= (messages.length ? Date.parse(messages[0].at) : opened)) && !messages.some(m =>
+    m.submitted && m.items?.some(item => item.id === n.complaint_id) && /was submitted|was linked/.test(n.message)
+  )).map(n => {
+    const help = n.target === "verification" ? " Attach a current photo and reply “fixed” or “still broken”." :
+      n.message.includes("submitted resolution evidence") ? " Reply “fixed”, “still broken”, or “request community verification”." : "";
+    return {role: "assistant", at: n.at, text: n.message + (n.message.includes(n.complaint_id) ? "" : " · " + n.complaint_id) + help};
+  });
+  const thread = [...messages, ...notices].sort((a,b) => Date.parse(a.at) - Date.parse(b.at));
   const greeting = user.name.split(" ")[0];
 
-  useEffect(() => {
+  const followLatest = useRef(true);
+  useLayoutEffect(() => {
     const panel = bottom.current?.parentElement;
-    if (!panel) return;
-    if (resume && !busy) panel.scrollTop = panel.scrollHeight;
-    else if (messages.length || busy) {
-      const lastPrompt = panel.querySelectorAll<HTMLElement>(".message.user");
-      lastPrompt[lastPrompt.length - 1]?.scrollIntoView({block: "start", behavior: "instant"});
-    }
-  }, [messages.length, busy, resume]);
+    if (panel && followLatest.current) panel.scrollTop = panel.scrollHeight;
+  }, [messages.length, busy, notices[0]?.at, history.isPending, invite, invitations.data]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -322,28 +324,27 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
     const outgoing = value.trim();
     setAnnouncement("");
     if (!outgoing && !media.length && !place && !options.text_only && !options.restart) return;
+    followLatest.current = true;
     setBusy(true); setOptimistic(outgoing || (options.text_only ? "Continue with text only" : options.restart ? "Start a new report" : "Shared evidence"));
     setError("");
     try {
-      const fresh = !resume && !firstTurn;
-      const reply = await send<Message>("/chat", {restart: fresh, text: outgoing, media_ids: media.map(x => x.id),
-        transcripts: media.flatMap(item => transcripts[item.id] ? [transcripts[item.id].id] : []), place, ...options});
+      const sharing = !!latestPreview && !!disclose[latestPreview];
+      const prompt = activeInvitation && !outgoing.includes("CV-") ? activeInvitation.complaint_id + " " + outgoing : outgoing;
+      const reply = await send<Message>("/chat" + query, {text: prompt, public: sharing, pin: sharing && pinDraft?.id === latestPreview ? pinDraft?.pin : undefined, media_ids: media.map(x => x.id),
+        transcripts: media.flatMap(item => transcripts[item.id] ? [transcripts[item.id].id] : []), place, ...options}, "POST", crypto.randomUUID?.());
       setAnnouncement(reply.text);
       setText(""); setMedia([]); setTranscripts({}); setPlace(null); setFailed([]);
-      await client.invalidateQueries({queryKey: ["chat"]});
-      if (fresh) {
-        const updated = client.getQueryData<{messages: Message[]}>(["chat"]);
-        setFirstTurn(updated?.messages.at(-2)?.at ?? null);
-        setStartOver(false);
-      }
+      await client.invalidateQueries();
+      if (activeInvitation) dismiss();
     } catch (error) {setError(err(error));}
     finally {setBusy(false); setOptimistic("");}
   }
 
   async function approve(preview: Preview) {
+    followLatest.current = true;
     setBusy(true); setError("");
     try {
-      const reply = await send<Message>("/chat/approve", {draft_id: preview.id, approved: true, public: !!disclose[preview.id], pin: disclose[preview.id] && pinDraft?.id === preview.id ? pinDraft.pin : undefined});
+      const reply = await send<Message>("/chat/approve" + query, {draft_id: preview.id, approved: true, public: !!disclose[preview.id], pin: disclose[preview.id] && pinDraft?.id === preview.id ? pinDraft.pin : undefined});
       setAnnouncement(reply.text);
       await client.invalidateQueries();
     } catch (error) {setError(err(error));}
@@ -351,17 +352,12 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
   }
 
   const sendReady = !!history.data && !history.error && text.length <= 4000 && !!(text.trim() || media.length || place) && !busy && !recording && !pendingAudio && !uploading;
-  const activeInvitation = invitations.data?.find(row => row.id === invite);
-  const latestPreview = [...messages].reverse().find(row => row.preview && !messages.some(m => m.submitted === row.preview?.id))?.preview?.id;
+  const activeInvitation = invitations.data?.find(row => row.id === invite && row.state === "pending");
+  const latestPreview = messages.at(-1)?.preview?.id;
   function dismiss() {
     const next = new URLSearchParams(params);
     next.delete("issue"); next.delete("verify");
     setParams(next, {replace:true});
-  }
-  function startFresh() {
-    if (!window.confirm("Start over? Your next message will begin a new report. Previous messages remain in history.")) return;
-    setFirstTurn(null); setStartOver(true); setParams({});
-    setText(""); setMedia([]); setPlace(null); setTranscripts({}); setFailed([]); setError(""); setAnnouncement("");
   }
   return <section className="chat-wrap">
     {admin && <div className="page-heading chat-title"><div>
@@ -370,19 +366,18 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
     </div></div>}
     <div className={`chat-layout ${admin ? "with-queue" : ""}`}>
     <div className="chat-panel">
-      <div className="chat-scroll">
+      <div className="chat-scroll" onScroll={event => {
+        const panel = event.currentTarget;
+        followLatest.current = panel.scrollHeight - panel.scrollTop - panel.clientHeight < 80;
+      }}>
         <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
         <QueryState query={history}/>
-        {!admin && !resume && !firstTurn && history.data && !history.error && !busy && !services.isPending && <Welcome speech={!!speech}/>}
-        {!admin && !!saved.length && !busy && <div className="thread-tools">
-          {!params.has("history") && <Link to="?history=1" onClick={() => {setStartOver(false); setFirstTurn(null);}}>{resume || firstTurn ? "View history" : "Resume conversation"}</Link>}
-          {(resume || firstTurn) && <button type="button" disabled={uploading || recording || pendingAudio} onClick={startFresh}>Start over</button>}
-        </div>}
+        {!admin && !messages.length && history.data && !history.error && !busy && !services.isPending && <Welcome speech={!!speech}/>}
         {admin && !messages.length && !history.isPending && <div className="chat-welcome"><span className="assistant-logo"><Sparkles size={28}/></span>
           <h2>How can I help, {greeting}?</h2>
           <div className="suggestions">{adminPrompts.map(({icon: Icon, text, prompt}) =>
             <button key={text} onClick={() => turn(prompt)} disabled={busy}><Icon size={17}/>{text}<ArrowRight size={14}/></button>)}</div></div>}
-        {messages.map((message, index) => {
+        {thread.map((message, index) => {
           const preview = message.preview;
           const submitted = preview && messages.some(row => row.submitted === preview.id);
           return <div key={index} className={`message ${message.role}`}>
@@ -395,7 +390,7 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
                 <dl><div><dt>Location</dt><dd>{preview.location}</dd></div><div><dt>Department</dt><dd>{preview.department}</dd></div>
                 <div><dt>Evidence</dt><dd>{preview.evidence_count} file(s)</dd></div></dl>
                 {submitted ? <span className="text-success"><Check size={17}/> Submitted</span> :
-                  latestPreview === preview.id && <><label className="check"><input type="checkbox" checked={!!disclose[preview.id]}
+                  message === messages.at(-1) && latestPreview === preview.id && <><label className="check"><input type="checkbox" checked={!!disclose[preview.id]}
                     onChange={e => setDisclose(current => ({...current, [preview.id]: e.target.checked}))}/> Show the approximate issue on the public map</label>
                   {disclose[preview.id] && <><Button type="button" variant="outline" onClick={() => setPinDraft({id: preview.id})}>Choose public map pin</Button>
                     {pinDraft?.id === preview.id && <Suspense fallback={<p>Loading map…</p>}><PinMap issues={[]} compact
@@ -403,10 +398,8 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
                   <Button disabled={busy || (!!disclose[preview.id] && !preview.has_coordinates &&
                     !(pinDraft?.id === preview.id && pinDraft.pin))} onClick={() => approve(preview)}><Check size={16}/>Approve and submit</Button></>}
               </article>}
-              {message.needs === "location" && index === messages.length - 1 && <Button className="share-location" disabled={busy} onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
-              {message.needs === "consistency" && index === messages.length - 1 && <Button variant="outline" disabled={busy} onClick={() => turn(text, {text_only: true})}>Continue with text only</Button>}
-              {!!message.sources?.length && <div className="source-list">{message.sources.map(source =>
-                <details key={source.section}><summary>{source.section}</summary><p>{source.text}</p><small>{source.document}</small></details>)}</div>}
+              {message.needs === "location" && message === messages.at(-1) && <Button className="share-location" disabled={busy} onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
+              {message.needs === "consistency" && message === messages.at(-1) && <Button variant="outline" disabled={busy} onClick={() => turn(text, {text_only: true})}>Continue with text only</Button>}
               {!!message.items?.length && <div className="chat-issues">{message.items.map(item =>
                 <Link to={`?${new URLSearchParams({...Object.fromEntries(params), issue:item.id})}`} key={item.id}><span>{item.title || item.id}<small>{item.id} · {item.department}</small></span>
                   <StatusTag status={item.status}/></Link>)}</div>}
@@ -414,6 +407,11 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
             {message.role === "user" && <UserAvatar/>}
           </div>;
         })}
+        {activeInvitation && <div className="message assistant"><span className="assistant-logo small"/>
+          <div className="bubble">{activeInvitation.complaint_id} · {activeInvitation.department}
+            <p>Attach a current photo and reply “fixed” or “still broken” with any details after a comma.</p>
+            {activeInvitation.photos.map(id => <a key={id} href={"/api/media/" + id} target="_blank" rel="noreferrer">View repair photo </a>)}
+            <button type="button" className="text-link" onClick={dismiss}>Cancel</button></div></div>}
         {optimistic && <div className="message user"><div className="bubble">{optimistic}</div><UserAvatar/></div>}
         {busy && <div className="message assistant"><span className="assistant-logo small"><Sparkles size={17}/></span>
           <WaitingDots label="Amal is preparing a reply"/></div>}
@@ -455,11 +453,16 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
               <Button type="button" variant="ghost" aria-label={recording ? "Stop recording" : "Record voice"} className={recording ? "recording" : ""}
                 title={speech ? "Dictate with " + speech.provider : "Speech provider required"} disabled={busy || uploading || pendingAudio || services.isPending} onClick={microphone}>{recording ? <Square size={14} fill="currentColor"/> : <Mic size={19}/>}</Button>
               <Button type="button" variant="ghost" aria-label="Share location" onClick={() => setPicker(true)}><MapPin size={17}/></Button>
-              <select aria-label="Speech language" value={language} disabled={recording || pendingAudio} onChange={event => {
-                setLanguage(event.target.value);
-                localStorage.setItem("amal-language", event.target.value);
-              }}><option value="">Auto language</option>{user.languages?.map(code => <option key={code} value={code}>
-                {new Intl.DisplayNames(["en"], {type:"language"}).of(code)}</option>)}</select>
+              <div className="speech-choice" onBlur={e => {if (!e.currentTarget.contains(e.relatedTarget)) setLanguageOpen(false);}}
+                onKeyDown={e => {if (e.key === "Escape") setLanguageOpen(false);}}>
+                <span>{language ? new Intl.DisplayNames(["en"], {type:"language"}).of(language) : "Auto"}</span>
+                <button type="button" aria-label="Speech language" aria-expanded={languageOpen} disabled={recording || !!pendingAudio}
+                  onClick={() => setLanguageOpen(!languageOpen)}>▾</button>
+                {languageOpen && <div className="speech-options">{["", ...(user.languages || [])].map(code =>
+                  <button type="button" key={code} aria-pressed={code === language} onClick={() => {
+                    setLanguage(code); localStorage.setItem("amal-language", code); setLanguageOpen(false);
+                  }}>{code ? new Intl.DisplayNames(["en"], {type:"language"}).of(code) : "Auto-detect"}</button>)}</div>}
+              </div>
             </>}
           </div>
           <Button type="submit" disabled={!sendReady} aria-label="Send message"><ArrowUp size={19}/></Button>
@@ -467,13 +470,13 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
       </form>
     </div>
     {admin && <aside className="panel assistant-queue"><SectionHead title="Priority queue"/>
-      <IssueRows issues={departmentQueue.data?.slice(0, 8) || []} admin onOpen={id => setParams({issue: id})}/>
+      <IssueRows issues={departmentQueue.data?.slice(0, 8) || []} admin onOpen={id => setParams({thread: threadId, issue: id})}/>
       <Link className="text-link queue-link" to="/admin/complaints">Open full queue <ArrowRight size={15}/></Link>
     </aside>}
     </div>
     {picker && <LocationPicker value={place} onClose={() => setPicker(false)} onSave={next => {setPlace(next); setPicker(false); composer.current?.focus();}}/>}
     {issue && <IssueDetail id={issue} admin={admin} onClose={dismiss}/>}
-    {activeInvitation && <VerificationForm invitation={activeInvitation} onClose={dismiss}/>}
+
     {invite && invitations.error && <Dialog title="Verification invitation" onClose={dismiss}><QueryState query={invitations}/></Dialog>}
     {invite && !activeInvitation && !invitations.error && !invitations.isPending && <Dialog title="Verification invitation" onClose={dismiss}><Fault message="This verification invitation is unavailable."/></Dialog>}
   </section>;
