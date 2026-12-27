@@ -60,6 +60,20 @@ def test_authentication_and_developer_permissions(client, login):
     assert client.get("/api/developer").status_code == 200
 
 
+def test_common_login_detects_stored_role_and_rejects_role_injection(client):
+    for email, role in (("citizen@civicdesk.test", "citizen"), ("roads@civicdesk.test", "admin")):
+        client.cookies.clear()
+        response = client.post("/api/auth/login", json={"email": email, "password": "SyntheticPassword2026"})
+        assert response.status_code == 200
+        assert response.json()["role"] == role
+
+    client.cookies.clear()
+    response = client.post("/api/auth/login", json={
+        "email": "citizen@civicdesk.test", "password": "SyntheticPassword2026", "role": "admin",
+    })
+    assert response.status_code == 422
+
+
 def test_department_queue_and_ownership(client, login):
     login("sanitation")
     queue = client.get("/api/complaints").json()

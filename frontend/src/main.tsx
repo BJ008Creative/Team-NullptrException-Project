@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, History, SquarePen, ArrowRight, Bell, ChartNoAxesColumnIncreasing, CircleCheck, ClipboardList, Clock3, Flag,
-  House, Menu, BellRing, CircleUserRound, Eye, EyeOff, Layers3, ListChecks, LogOut, Map, MapPin, MessageSquareText, Plus, Settings, ShieldCheck, Sparkles, UsersRound } from "lucide-react";
+  House, Menu, BellRing, CircleUserRound, Eye, EyeOff, Layers3, ListChecks, LogOut, Map, MapPin, MessageSquareText, Plus, Settings, ShieldCheck, Sparkles } from "lucide-react";
 import { api, categories, date, err, send, statusLabels, type Page, type Account, type Invitation, type Issue, type Notice, type PublicIssue, type Status } from "./api";
 import { Button } from "./components/ui/button";
 import { CategoryIcon, Empty, Fault, IssueRows, Metric, SectionHead, Pager, QueryState } from "./ui";
@@ -67,9 +67,6 @@ function Login() {
   const authView = authParams.get("view");
   const register = authView === "register";
   function setRegister(value: boolean) {setAuthParams({view: value ? "register" : "signin"}, {replace: true});}
-  const [identity, setIdentity] = useState<"citizen" | "admin">("citizen");
-  const admin = identity === "admin";
-  const [invitation, setInvitation] = useState("");
   const [email, setEmail] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [password, setPassword] = useState("");
@@ -79,9 +76,9 @@ function Login() {
   async function submit() {
     setBusy(true); setError("");
     try {
-      const route = !register ? "login" : admin ? "register-admin" : "register";
+      const route = register ? "register" : "login";
       const account = await send<Account>(`/auth/${route}`, {
-        email, password, ...(register ? {name} : {}), ...(register && admin ? {invitation: invitation.trim()} : {})
+        email, password, ...(register ? {name} : {})
       });
       if (account.role === "citizen" && window.isSecureContext && navigator.geolocation) {
         const locationKey = `jansetu-auto-location:${account.email}`;
@@ -97,9 +94,6 @@ function Login() {
     } catch (error) {setError(err(error));}
     finally {setBusy(false);}
   }
-  function switchRole(role: "citizen" | "admin") {
-    setPassword(""); setShowPassword(false); setInvitation(""); setIdentity(role); setRegister(false); setEmail(current => !current || Object.values(devEmails).includes(current) ? (meta.data?.demo ? devEmails[role] : "") : current); setError("");
-  }
   return <main className="login-shell">
     <header className="login-header">
       <Link to="/login"><img className="jansetu-mark" src="/jansetu-logo.png" alt=""/>JanSetu</Link>
@@ -109,22 +103,14 @@ function Login() {
       <WelcomeTitle/>
       <p>Make your first query today</p>
       <Button asChild className="login-start"><Link to="?view=signin">Sign in</Link></Button>
-      <Link className="login-create" to="?view=register">Create a citizen account</Link>
+      <Link className="login-create" to="?view=register">Create an account</Link>
     </section> : <section className="login-side">
       <div className="login-form">
-        <h2>{register ? (admin ? "Create an admin account" : "Create an account") : "Welcome to JanSetu"}</h2>
-        <p>{register ? (admin ? "Use the one-time invite code from your department." : "Create a citizen account to report and track issues.") : "Sign in to your workspace."}</p>
-        <div className="role-switch" aria-label="Sign-in experience">
-          <button type="button" aria-pressed={identity === "citizen"} className={identity === "citizen" ? "active" : ""} onClick={() => switchRole("citizen")}><UsersRound size={17}/>Citizen</button>
-          <button type="button" aria-pressed={identity === "admin"} className={identity === "admin" ? "active" : ""} onClick={() => switchRole("admin")}><ShieldCheck size={17}/>Administrator</button>
-        </div>
+        <h2>{register ? "Create an account" : "Welcome to JanSetu"}</h2>
+        <p>{register ? "Create a citizen account to report and track issues." : "Sign in to your workspace."}</p>
         <form className="form" onSubmit={e => {e.preventDefault(); void submit();}}>
           {register && <label>Full name<input value={name} onChange={e => setName(e.target.value)} placeholder="Your name" maxLength={100} required autoComplete="name"/></label>}
           <label>Email address<input value={email} type="email" autoComplete="username" onChange={e => setEmail(e.target.value)} placeholder="you@example.com" required/></label>
-          {register && admin && <label>Department invite code
-            <input value={invitation} onChange={e => setInvitation(e.target.value)} autoComplete="off"
-              placeholder="Enter your one-time code" required maxLength={128} spellCheck={false}/>
-          </label>}
           <div className="login-password">
             <label htmlFor="login-password">Password</label>
             <div className="password-field">
@@ -142,9 +128,9 @@ function Login() {
           <Button type="submit" disabled={busy}>{busy ? "Please wait…" : register ? "Create account" : "Sign in"}<ArrowRight size={18}/></Button>
         </form>
         <div className="login-register">{register ? "Already have an account?" : "New to JanSetu?"}
-          <button className="text-link" onClick={() => {setPassword(""); setShowPassword(false); setInvitation(""); setRegister(!register); setError("");}}>{register ? "Sign in" : admin ? "Create an admin account" : "Create a citizen account"}</button></div>
+          <button className="text-link" onClick={() => {setPassword(""); setShowPassword(false); setRegister(!register); setError("");}}>{register ? "Sign in" : "Create an account"}</button></div>
         {meta.data?.demo && !register && <div className="demo-help"><strong>Try a synthetic account</strong><p>Use the password supplied during demo setup.</p>
-          <div>{Object.entries(devEmails).map(([label, account]) => <button key={label} onClick={() => {setPassword(""); setShowPassword(false); setInvitation(""); setEmail(account); setIdentity(label === "admin" ? "admin" : "citizen");}}>{label}</button>)}</div></div>}
+          <div>{Object.entries(devEmails).map(([label, account]) => <button key={label} onClick={() => {setPassword(""); setShowPassword(false); setEmail(account);}}>{label}</button>)}</div></div>}
       </div>
     </section>}
   </main>;
