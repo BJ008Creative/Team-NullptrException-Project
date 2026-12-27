@@ -1,6 +1,9 @@
 # JanSetu
 
 **Cosmicraft Labs AI Hackathon · Unstop · Team NullptrException**
+<img width="271" height="67" alt="image" src="https://github.com/user-attachments/assets/1d6b2390-8b26-4fd7-9a73-f4f5755f428f" />
+
+
 
 JanSetu is a civic issue reporting prototype for Indian communities. Residents can describe a broken streetlight, pothole, or water leak in chat, add evidence, and confirm a report before it reaches the responsible department. Department staff can manage their queue and submit repair evidence. The reporter or an invited resident can then review the repair.
 
