@@ -3,7 +3,7 @@
 **Cosmicraft Labs AI Hackathon · Unstop · Team NullptrException**
 
 
-<img width="271" height="67" alt="image" src="https://github.com/user-attachments/assets/80e9bbc7-6257-4222-bb67-11dd651e61d0" />
+<img width="500" height="300" alt="image" src="https://github.com/user-attachments/assets/80e9bbc7-6257-4222-bb67-11dd651e61d0" />
 
 
 
