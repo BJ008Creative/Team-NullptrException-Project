@@ -300,7 +300,6 @@
 .composer-actions { justify-content:space-between; }
 .composer-actions > div:first-child { margin-right:auto; }
 .composer-actions > .primary,.composer-actions > button[type="submit"] { margin-left:auto; }
-.chat-scroll .message.assistant:not(.intro) .bubble { background:transparent; border:0; box-shadow:none; padding:4px 0; }
 .resident .composer-actions .speech-choice > button { width:30px; font-size:1rem; }
 .speech-options { position:absolute; bottom:calc(100% + 10px); right:0; z-index:5; background:white; border:1px solid #a4c97a; padding:6px; border-radius:16px; box-shadow:0 6px 24px #223c1724; width:158px; max-height: min(38dvh,320px); overflow:auto; }
 .resident .composer-actions .speech-options button { display:block; width:100%; height:auto; padding:8px 12px; background:white; color:var(--forest); text-align:left; border-radius:10px; }
