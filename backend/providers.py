@@ -169,7 +169,9 @@ async def request(url, key, timeout, *, body=None, form=None, files=None):
             code = None
         if code in {"content_filter", "content_policy_violation", "policy_violation", "safety_block"}:
             raise ProviderError("policy_rejection")
-        raise ProviderError(f"http_{status}", status in (401, 404, 408, 429) or status >= 500)
+        if code == "tool_use_failed":
+            raise ProviderError("tool_use_failed", True)
+        raise ProviderError(f"http_{status}", status in (401, 403, 404, 408, 429) or status >= 500)
     try:
         return response.json()
     except ValueError as exc:
@@ -299,7 +301,7 @@ async def run(cap, **kwargs):
             log_call(cap, provider, model, began, fallback, last.category)
             if not last.retryable:
                 raise last
-            if attempt < settings.retries and last.category not in {"http_401", "http_403", "http_404", "invalid_response"}:
+            if attempt < settings.retries and last.category not in {"http_401", "http_403", "http_404", "invalid_response", "tool_use_failed"}:
                 await asyncio.sleep(.3 * (attempt + 1))
             else:
                 break

@@ -128,8 +128,8 @@ export function IssueMap({issues, compact = false, focus}: {issues: PublicIssue[
   </div>;
 }
 
-export function Metric({label, value, detail, tone, icon}: {label: string; value: number; detail: string; tone: string; icon: ReactNode}) {
-  return <article className="metric"><div className={`metric-icon ${tone}`}>{icon}</div><p>{label}</p><strong>{value}</strong><small>{detail}</small></article>;
+export function Metric({label, value, detail, tone, icon}: {label: string; value: number; detail?: string; tone: string; icon: ReactNode}) {
+  return <article className="metric"><div className={`metric-icon ${tone}`}>{icon}</div><p>{label}</p><strong>{value}</strong>{detail && <small>{detail}</small>}</article>;
 }
 
 export function SectionHead({title, children}: {title: string; children?: ReactNode}) {

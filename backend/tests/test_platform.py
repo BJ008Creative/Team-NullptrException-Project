@@ -185,6 +185,34 @@ def test_missing_location_and_cross_department(client, login):
     assert "reporter" not in str(answer["items"]).lower()
 
 
+def test_admin_work_area_follow_up_uses_configured_planner(client, login, monkeypatch):
+    login("roads")
+
+    async def model(cap, **kwargs):
+        if cap == "jev":
+            return providers.Result(providers.Decision(intent="cross_department_query", category="unknown", urgency="normal").model_dump(), "test", "test")
+        assert cap == "planner"
+        messages = kwargs["messages"]
+        if messages[-1]["role"] == "tool":
+            assert "Water & Drainage" in messages[-1]["content"]
+            return providers.Result({"content": "Water & Drainage is working on Oak Avenue."}, "test", "test")
+        if messages[-1]["content"] == "Oak Avenue":
+            assert kwargs["tools"][0]["function"]["name"] == "find_cross_department_work"
+            return providers.Result({"tool_calls": [{"id": "lookup", "type": "function", "function": {
+                "name": "find_cross_department_work", "arguments": '{"area":"Oak Avenue"}'}}]}, "test", "test")
+        return providers.Result({"content": "Which street or area should I check?"}, "test", "test")
+
+    monkeypatch.setattr(providers, "run", model)
+    assert chat(client, text="Check whether other departments have ongoing work.")["needs"] == "work_area"
+    assert chat(client, text="Oak Avenue")["text"] == "Water & Drainage is working on Oak Avenue."
+
+
+def test_admin_work_area_follow_up_without_keys(client, login):
+    login("roads")
+    assert chat(client, text="Check whether other departments have ongoing work.")["needs"] == "work_area"
+    assert any(item["department"] == "Water & Drainage" for item in chat(client, text="Oak Avenue")["items"])
+
+
 def test_provider_validation_secret_and_fallback(client, login, monkeypatch):
     login("roads")
     assert client.put("/api/developer/routes/asr", json={"provider": "groq", "model": providers.GROQ_TEXT}).status_code == 422
@@ -481,3 +509,30 @@ def test_public_pin_can_be_set_at_approval_or_after_filing(client, login):
     markers = {row["id"]: row for row in client.get("/api/public").json()}
     assert {first_id, second_id} <= markers.keys()
     assert markers[first_id]["lat"] == 12.97
+
+
+def test_location_or_photo_can_arrive_before_description(client, login):
+    login("citizen")
+    location = {"label": "Cubbon Park", "lat": 12.976, "lng": 77.592}
+    waiting = chat(client, place=location, restart=True)
+    assert waiting["needs"] == "description"
+    ready = chat(client, text="A large pothole is blocking the lane")
+    assert ready["preview"]["location"] == "Cubbon Park"
+    assert ready["preview"]["has_coordinates"]
+
+    waiting = chat(client, media_ids=[photo(client)], restart=True)
+    assert waiting["needs"] == "description"
+    ready = chat(client, text="There is a pothole", place=location)
+    assert ready["preview"]["evidence_count"] == 1
+
+
+def test_configured_provider_failure_prompts_retry(client, login, monkeypatch):
+    login("citizen")
+
+    async def unavailable(*args, **kwargs):
+        raise providers.ProviderError("http_429", True)
+
+    monkeypatch.setattr(providers, "run", unavailable)
+    response = client.post("/api/chat", json={"text": "A pothole is blocking the lane"})
+    assert response.status_code == 503
+    assert "retry" in response.json()["detail"]

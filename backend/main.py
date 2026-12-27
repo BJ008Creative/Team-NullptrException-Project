@@ -442,7 +442,7 @@ async def chat(payload: Chat, db: Db, user: Account):
                     "consistency": "Replace the photo or continue with text only first."}
         result = {"text": guidance[waiting], "needs": waiting} if waiting in guidance else {
             "text": "Use Approve and submit on your complaint preview. If there is no preview, send the issue description and location."}
-    elif payload.restart and not payload.text.strip() and not payload.media_ids:
+    elif payload.restart and not payload.text.strip() and not payload.media_ids and not payload.place:
         convo.pending = None
         result = {"text": "Tell me about the new issue whenever you’re ready."}
     else:

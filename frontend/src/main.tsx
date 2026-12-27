@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { BrowserRouter, Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, Bell, ChartNoAxesColumnIncreasing, CircleCheck, ClipboardList, Clock3, Flag,
-  House, Menu, BellRing, CircleUserRound, Layers3, ListChecks, LogOut, Map, MapPin, MessageSquareText, Plus, Settings, ShieldCheck, Sparkles, UsersRound } from "lucide-react";
+  House, Menu, BellRing, CircleUserRound, Layers3, ListChecks, LogOut, Map, MapPin, MessageSquareText, Plus, Settings, ShieldCheck, UsersRound } from "lucide-react";
 import { api, categories, date, err, send, statusLabels, type Page, type Account, type Invitation, type Issue, type Notice, type PublicIssue, type Status } from "./api";
 import { Button } from "./components/ui/button";
 import { CategoryIcon, Empty, Fault, IssueRows, Metric, SectionHead, Pager, QueryState } from "./ui";
@@ -37,15 +37,14 @@ const adminNav = [
   {path: "analytics", text: "Analytics", icon: ChartNoAxesColumnIncreasing},
 ];
 
-function Brand() {
-  return <div className="brand"><span><Layers3 size={22}/></span><div>Amal<small>COMMUNITY WORKSPACE</small></div></div>;
-}
-
 function Login() {
   const client = useQueryClient();
   const navigate = useNavigate();
   const meta = useQuery({queryKey: ["meta"], queryFn: () => api<{demo: boolean}>("/meta")});
-  const [register, setRegister] = useState(false);
+  const [authParams, setAuthParams] = useSearchParams();
+  const authView = authParams.get("view");
+  const register = authView === "register";
+  function setRegister(value: boolean) {setAuthParams({view: value ? "register" : "signin"}, {replace: true});}
   const [identity, setIdentity] = useState<"citizen" | "admin">("citizen");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -56,6 +55,14 @@ function Login() {
     setBusy(true); setError("");
     try {
       const account = await send<Account>(`/auth/${register ? "register" : "login"}`, {email, password, ...(register ? {name} : {})});
+      if (account.role === "citizen" && window.isSecureContext && navigator.geolocation) {
+        const locationKey = `jansetu-auto-location:${account.email}`;
+        if (localStorage.getItem(locationKey) === null) {
+          navigator.geolocation.getCurrentPosition(() => {
+            if (localStorage.getItem(locationKey) === null) localStorage.setItem(locationKey, "true");
+          }, () => undefined, {timeout: 20000, maximumAge: 30000});
+        }
+      }
       client.removeQueries({predicate: query => query.queryKey[0] !== "account"});
       client.setQueryData(["account"], account);
       navigate(home(account.role), {replace: true});
@@ -66,17 +73,18 @@ function Login() {
     setPassword(""); setIdentity(role); setRegister(false); setEmail(current => !current || Object.values(devEmails).includes(current) ? (meta.data?.demo ? devEmails[role] : "") : current); setError("");
   }
   return <main className="login-shell">
-    <section className="login-cover">
-      <Brand/>
-      <div className="login-illustration" aria-hidden="true"><div/><div/><div/><div/><div/><div/><div/></div>
-      <div className="login-cover-copy"><h1>A better way<br/>to report<br/>local issues.</h1>
-        <p>Report a problem, follow the repair, and see how your neighborhood is changing.</p></div>
-      <div className="login-footer"><MapPin size={15}/> Built for residents and city departments</div>
-    </section>
-    <section className="login-side">
+    <header className="login-header">
+      <Link to="/login"><img className="jansetu-mark" src="/jansetu-logo.png" alt=""/>JanSetu</Link>
+    </header>
+    <div className="login-waves" aria-hidden="true"/>
+    {!authView ? <section className="login-welcome">
+      <h1>JanSetu is here to let your voice be heard.</h1>
+      <p>Make your first query today</p>
+      <Button asChild className="login-start"><Link to="?view=signin">Sign in</Link></Button>
+      <Link className="login-create" to="?view=register">Create a citizen account</Link>
+    </section> : <section className="login-side">
       <div className="login-form">
-        <div className="mobile-brand"><Brand/></div>
-        <h2>{register ? "Create an account" : "Welcome to Amal"}</h2>
+        <h2>{register ? "Create an account" : "Welcome to JanSetu"}</h2>
         <p>{register ? "Create a citizen account to report and track issues." : "Your account determines which workspace opens."}</p>
         <div className="role-switch" aria-label="Sign-in experience">
           <button type="button" aria-pressed={identity === "citizen"} className={identity === "citizen" ? "active" : ""} onClick={() => switchRole("citizen")}><UsersRound size={17}/>Citizen</button>
@@ -87,15 +95,15 @@ function Login() {
           <label>Email address<input value={email} type="email" autoComplete="username" onChange={e => setEmail(e.target.value)} placeholder="you@example.com" required/></label>
           <label>Password<input value={password} type="password" autoComplete={register ? "new-password" : "current-password"}
             onChange={e => setPassword(e.target.value)} placeholder={register ? "At least 12 characters" : "Enter your password"} minLength={register ? 12 : 1} required/></label>
-          <Fault message={error}/>{!register && error && <p>New to Amal? Choose Create a citizen account below.</p>}
+          <Fault message={error}/>{!register && error && <p>New to JanSetu? Choose Create a citizen account below.</p>}
           <Button type="submit" disabled={busy}>{busy ? "Please wait…" : register ? "Create account" : "Sign in"}<ArrowRight size={18}/></Button>
         </form>
-        {identity === "citizen" && <div className="login-register">{register ? "Already have an account?" : "New to Amal?"}
+        {identity === "citizen" && <div className="login-register">{register ? "Already have an account?" : "New to JanSetu?"}
           <button className="text-link" onClick={() => {setPassword(""); setRegister(!register); setEmail(""); setError("");}}>{register ? "Sign in" : "Create a citizen account"}</button></div>}
         {meta.data?.demo && !register && <div className="demo-help"><strong>Try a synthetic account</strong><p>Use the password supplied during demo setup.</p>
           <div>{Object.entries(devEmails).map(([label, account]) => <button key={label} onClick={() => {setPassword(""); setEmail(account); setIdentity(label === "admin" ? "admin" : "citizen");}}>{label}</button>)}</div></div>}
       </div>
-    </section>
+    </section>}
   </main>;
 }
 
@@ -126,7 +134,7 @@ function Shell({user}: {user: Account}) {
   </button>;
   return <div className={`shell ${admin ? "department" : "resident"} ${collapsed ? "collapsed" : ""}`}>
     <aside className="sidebar" id="sidebar">
-      <Link className="amal-brand" to={home(user.role)}><span/>Amal</Link>
+      <Link className="amal-brand" to={home(user.role)}><img className="jansetu-mark" src="/jansetu-logo.png" alt=""/>JanSetu</Link>
       {toggle}
       <nav aria-label="Workspace navigation">{nav.map(({path, text, icon: Icon}) =>
         <NavLink className={({isActive}) => isActive || (!admin && path === "complaints" && /\/(map|verification)$/.test(location.pathname)) ? "active" : ""} title={text} aria-label={text} to={`${prefix}/${path}`} key={path}><Icon size={19}/><span>{text}</span></NavLink>)}
@@ -139,7 +147,7 @@ function Shell({user}: {user: Account}) {
     </aside>
     <div className="main-area">
       <header className="topbar">
-        <Link className="amal-brand mobile-brand" to={home(user.role)}><span/>Amal</Link>
+        <Link className="amal-brand mobile-brand" to={home(user.role)}><img className="jansetu-mark" src="/jansetu-logo.png" alt=""/>JanSetu</Link>
         <Link className="bell" aria-label={notifications.data ? `Notifications, ${unread} unread` : "Notifications"} aria-current={location.pathname.endsWith("/notifications") ? "page" : undefined} to={`${prefix}/notifications`}>
           <BellRing size={31} fill="white"/>{unread > 0 && <b>{unread}</b>}
         </Link>
@@ -148,7 +156,7 @@ function Shell({user}: {user: Account}) {
       <main className={`content ${location.pathname.endsWith("/chat") ? "chat-content" : ""}`}>
         <Fault message={logoutError}/>
         <Routes>
-          {admin && <Route path="dashboard" element={<Dashboard user={user}/>}/>}
+          {admin && <Route path="dashboard" element={<Dashboard/>}/>}
           {!admin && <Route path="settings" element={<ResidentSettings user={user}/>}/>}
           <Route path="chat" element={<ChatPage user={user} draft={draft}/>}/>
           <Route path="complaints" element={<Complaints user={user}/>}/>
@@ -172,6 +180,20 @@ function Shell({user}: {user: Account}) {
 
 function ResidentSettings({user}: {user: Account}) {
   const [params] = useSearchParams();
+  const locationKey = `jansetu-auto-location:${user.email}`;
+  const [autoLocation, setAutoLocation] = useState(() => localStorage.getItem(locationKey) === "true");
+  const [locationNotice, setLocationNotice] = useState("");
+  function setLocation(enabled: boolean) {
+    if (!enabled) {
+      localStorage.setItem(locationKey, "false"); setAutoLocation(false); setLocationNotice(""); return;
+    }
+    if (!window.isSecureContext || !navigator.geolocation) {
+      setLocationNotice("Location access requires HTTPS or localhost in a compatible browser."); return;
+    }
+    navigator.geolocation.getCurrentPosition(() => {
+      localStorage.setItem(locationKey, "true"); setAutoLocation(true); setLocationNotice("Automatic location is enabled on this browser.");
+    }, () => setLocationNotice("Allow this site to access your location in your browser settings, then try again."), {timeout: 20000});
+  }
   return <section className="amal-settings">
     <h1>Settings</h1>
     {user.role === "citizen" && <details>
@@ -180,6 +202,9 @@ function ResidentSettings({user}: {user: Account}) {
         <Link to="/citizen/verification">Community preferences and verification</Link>
         <Link to="/citizen/map">Issue map</Link>
         <Link to="/citizen/chat?history=1">Resume conversation</Link>
+        <label className="check"><input type="checkbox" checked={autoLocation} onChange={event => setLocation(event.target.checked)}/>
+          Use my current location for complaints when a location is needed</label>
+        <p role="status">{locationNotice}</p>
         <label>Voice language <select defaultValue={localStorage.getItem("amal-language") || ""}
           onChange={e => localStorage.setItem("amal-language", e.target.value)}>
           <option value="">Auto language</option>{user.languages?.map(code =>
@@ -197,44 +222,31 @@ function useSummary() {
   return useQuery({queryKey: ["issues", "summary"], queryFn: () => api<Record<string, number>>("/complaint-summary")});
 }
 
-function Dashboard({user}: {user: Account}) {
-  const admin = user.role === "admin", prefix = `/${user.role}`;
+function Dashboard() {
   const navigate = useNavigate();
   const issues = useQuery({queryKey: ["issues"], queryFn: () => api<Issue[]>("/complaints")});
-
   const notifications = useQuery({queryKey: ["notifications"], queryFn: () => api<Notice[]>("/notifications")});
   const rows = issues.data || [];
   const summary = useSummary();
-  if (summary.isPending || summary.error || !summary.data) return <QueryState query={summary}/>;
-  const active = summary.data.NotResolved + summary.data.WorkInProgress;
-  const review = summary.data.AdminVerified;
-  const completed = summary.data.Completed;
-  function open(id: string) {navigate(admin ? `${prefix}/complaints?issue=${id}` : `${prefix}/chat?issue=${id}`);}
-  return <>
-    <div className="page-heading"><div><h1>{admin ? "Department overview" : `Welcome, ${user.name.split(" ")[0]}`}</h1>
-      <p>{admin ? "Monitor your queue, verification requests, and service targets." : "Here’s what’s happening with your reports and in your neighborhood."}</p></div>
-      <Button asChild><Link to={`${prefix}/chat`}>{admin ? <MessageSquareText size={17}/> : <Plus size={19}/>}
-        {admin ? "Open assistant" : "Report an issue"}</Link></Button></div>
-    <section className="hero">
-      <div className="hero-decoration" aria-hidden="true"><div/><div/><div/><div/><div/></div>
-      <div className="hero-copy"><span className="hero-icon"><Sparkles size={20}/></span>
-        <h2>{admin ? "Coordinate through your assistant" : "Report it in a conversation"}</h2>
-        <p>{admin ? "Ask about your priority queue, get details on a complaint, or look up work happening nearby." :
-          "Tell Amal what happened. Attach a photo, share a location, and review your report before sending it."}</p>
-        <Button variant="light" asChild><Link to={`${prefix}/chat`}>{admin ? "Open department chat" : "Start a conversation"}<ArrowRight size={17}/></Link></Button>
-      </div>
-    </section>
-    <div className="metrics">
-      <Metric label={admin ? "Department complaints" : "My complaints"} value={summary.data.total} detail="All tracked complaints" tone="violet" icon={<ClipboardList size={20}/>}/>
-      <Metric label="Active" value={active} detail="Open or in progress" tone="blue" icon={<Clock3 size={20}/>}/>
-      <Metric label="Awaiting verification" value={review} detail="Department evidence submitted" tone="amber" icon={<ShieldCheck size={20}/>}/>
-      <Metric label="Completed" value={completed} detail="Verified resolutions" tone="green" icon={<CircleCheck size={20}/>}/>
+  function open(id: string) {navigate(`/admin/complaints?issue=${id}`);}
+  return <div className="department-overview">
+    <div className="page-heading">
+      <h1>Department overview</h1>
+      <Button asChild><Link to="/admin/chat"><MessageSquareText size={17}/>Open assistant</Link></Button>
     </div>
+    <QueryState query={summary}/>
+    {summary.data && !summary.error &&
+    <div className="metrics">
+      <Metric label="Department complaints" value={summary.data.total} tone="violet" icon={<ClipboardList size={20}/>}/>
+      <Metric label="Active" value={summary.data.NotResolved + summary.data.WorkInProgress} tone="blue" icon={<Clock3 size={20}/>}/>
+      <Metric label="Awaiting verification" value={summary.data.AdminVerified} tone="amber" icon={<ShieldCheck size={20}/>}/>
+      <Metric label="Completed" value={summary.data.Completed} tone="green" icon={<CircleCheck size={20}/>}/>
+    </div>}
     <div className="dashboard-grid">
-      <section className="panel"><SectionHead title={admin ? "Priority queue" : "Recent complaints"}>
-        <Link className="text-link" to={`${prefix}/complaints`}>View all <ArrowRight size={15}/></Link></SectionHead>
+      <section className="panel"><SectionHead title="Priority queue">
+        <Link className="text-link" to="/admin/complaints">View all <ArrowRight size={15}/></Link></SectionHead>
         <QueryState query={issues}/>
-        {issues.data && !issues.error && <IssueRows issues={rows.slice(0,5)} admin={admin} onOpen={open}/>}
+        {issues.data && !issues.error && <IssueRows issues={rows.slice(0,5)} admin onOpen={open}/>}
       </section>
       <section className="panel">
         <SectionHead title="Recent updates"><Link className="text-link" to="/admin/notifications">View all</Link></SectionHead>
@@ -242,7 +254,7 @@ function Dashboard({user}: {user: Account}) {
         {notifications.data && !notifications.error && <NoticeRows rows={notifications.data.slice(0,4)} onOpen={row => open(row.complaint_id)}/>}
       </section>
     </div>
-  </>;
+  </div>;
 }
 
 function Complaints({user}: {user: Account}) {
@@ -407,7 +419,7 @@ function Analytics() {
 
 function App() {
   const account = useQuery({queryKey: ["account"], queryFn: () => api<Account>("/me"), staleTime: 5 * 60 * 1000});
-  if (account.isPending) return <main className="app-loading"><Layers3 size={28}/><span>Loading Amal…</span></main>;
+  if (account.isPending) return <main className="app-loading"><img className="jansetu-mark" src="/jansetu-logo.png" alt=""/><span>Loading JanSetu…</span></main>;
   return <Routes>
     <Route path="/developer-tools" element={<Navigate replace to={!account.data ? "/login" :
       account.data.role === "admin" && account.data.developer ? "/admin/developer-settings" : home(account.data.role)}/>}/>

@@ -5,8 +5,8 @@ import { Link, useSearchParams } from "react-router-dom";
 import { CircleUserRound, Upload,  ArrowRight, ArrowUp, AudioLines, Check, FileImage, LocateFixed, MapPin, MessageSquareText,
   Mic, Paperclip, ShieldCheck, Sparkles, Square, X } from "lucide-react";
 import { Button } from "./components/ui/button";
-import { api, categories, err, send, upload, type ProviderInfo, type Account, type Invitation, type Issue, type Media, type Message, type Place, type Pin, type Preview } from "./api";
-import { Dialog, QueryState, Fault, IssueRows, SectionHead, StatusTag } from "./ui";
+import { api, categories, err, send, upload, type ProviderInfo, type Account, type Invitation, type Media, type Message, type Place, type Pin, type Preview } from "./api";
+import { Dialog, QueryState, Fault } from "./ui";
 import { IssueDetail, VerificationForm } from "./issues";
 const PinMap = lazy(() => import("./issue-map"));
 
@@ -47,7 +47,7 @@ function LocationPicker({value, onSave, onClose}: {value: Place | null; onSave: 
 
 function Welcome({speech}: {speech: boolean}) {
   const greetings = [
-    "Hi, I am Amal, your assistant for all your queries and reports.",
+    "Hi, I am JanSetu, your assistant for all your queries and reports.",
     speech ? "You can use the mic to speak in your native language." : "Type a question or attach a photo to report a local issue.",
   ];
   const [count, setCount] = useState(0);
@@ -107,7 +107,6 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
   const issue = params.get("issue");
   const invite = params.get("verify");
   const admin = user.role === "admin";
-  const departmentQueue = useQuery({queryKey: ["issues"], queryFn: () => api<Issue[]>("/complaints"), enabled: admin});
   const history = useQuery({queryKey: ["chat"], queryFn: () => api<History>("/chat")});
   const invitations = useQuery({queryKey: ["verification"], queryFn: () => api<Invitation[]>("/verification"), enabled: !!invite});
   const [text, setText] = draft.text;
@@ -199,6 +198,7 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
       Array.from(files).slice(selected.length).map(file => file.name).join(", ") : "");
     setUploading(true);
     setFailed([]);
+    const photos: Media[] = [];
     try {
       for (const file of selected) {
         setProgress("Uploading " + file.name);
@@ -209,7 +209,8 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
           setError(err(reason));
           continue;
         }
-        setMedia(current => [...current, item]);
+        if (item.mime.startsWith("image/")) photos.push(item);
+        else setMedia(current => [...current, item]);
         try {
           if (item.mime.startsWith("image/")) {
             setProgress("Analysing " + file.name);
@@ -226,6 +227,7 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
         } catch (reason) { setError(item.name + " attached. " + err(reason) + " Remove and reattach to retry."); }
       }
     } finally { setUploading(false); setProgress(""); }
+    if (photos.length) await turn("", {}, {files: photos});
   }
 
   function removeFile(item: Media) {
@@ -317,19 +319,21 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
     }
   }
 
-  async function turn(value = text, options: {text_only?: boolean; restart?: boolean} = {}) {
-    if (busy || recording || pendingAudio || uploading || text.length > 4000 || !history.data || history.error) return;
+  async function turn(value = text, options: {text_only?: boolean; restart?: boolean} = {}, shared?: {files?: Media[]; place?: Place}) {
+    if (busy || recording || pendingAudio || (uploading && !shared) || text.length > 4000 || !history.data || history.error) return;
     const outgoing = value.trim();
+    const outgoingMedia = shared ? shared.files ?? [] : media;
+    const outgoingPlace = shared ? shared.place ?? null : place;
     setAnnouncement("");
-    if (!outgoing && !media.length && !place && !options.text_only && !options.restart) return;
+    if (!outgoing && !outgoingMedia.length && !outgoingPlace && !options.text_only && !options.restart) return;
     setBusy(true); setOptimistic(outgoing || (options.text_only ? "Continue with text only" : options.restart ? "Start a new report" : "Shared evidence"));
     setError("");
     try {
       const fresh = !resume && !firstTurn;
-      const reply = await send<Message>("/chat", {restart: fresh, text: outgoing, media_ids: media.map(x => x.id),
-        transcripts: media.flatMap(item => transcripts[item.id] ? [transcripts[item.id].id] : []), place, ...options});
+      const reply = await send<Message>("/chat", {restart: fresh, text: outgoing, media_ids: outgoingMedia.map(x => x.id),
+        transcripts: outgoingMedia.flatMap(item => transcripts[item.id] ? [transcripts[item.id].id] : []), place: outgoingPlace, ...options});
       setAnnouncement(reply.text);
-      setText(""); setMedia([]); setTranscripts({}); setPlace(null); setFailed([]);
+      if (!shared) {setText(""); setMedia([]); setTranscripts({}); setPlace(null); setFailed([]);}
       await client.invalidateQueries({queryKey: ["chat"]});
       if (fresh) {
         const updated = client.getQueryData<{messages: Message[]}>(["chat"]);
@@ -351,6 +355,23 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
   }
 
   const sendReady = !!history.data && !history.error && text.length <= 4000 && !!(text.trim() || media.length || place) && !busy && !recording && !pendingAudio && !uploading;
+  const automaticLocationAttempt = useRef<string | undefined>(undefined);
+  const lastMessage = messages.at(-1);
+  useEffect(() => {
+    if (admin || busy || uploading || recording || pendingAudio || lastMessage?.needs !== "location" ||
+      automaticLocationAttempt.current === lastMessage.at ||
+      localStorage.getItem(`jansetu-auto-location:${user.email}`) !== "true" ||
+      !navigator.geolocation || !navigator.permissions) return;
+    automaticLocationAttempt.current = lastMessage.at;
+    let cancelled = false;
+    void navigator.permissions.query({name: "geolocation"}).then(permission => {
+      if (cancelled || permission.state !== "granted") return;
+      navigator.geolocation.getCurrentPosition(({coords}) => {
+        if (!cancelled) void turn("", {}, {place: {label: "Current location", lat: coords.latitude, lng: coords.longitude}});
+      }, () => undefined, {timeout: 12000, maximumAge: 30000});
+    }).catch(() => undefined);
+    return () => {cancelled = true;};
+  }, [admin, busy, uploading, recording, pendingAudio, lastMessage?.at, lastMessage?.needs, user.email]);
   const activeInvitation = invitations.data?.find(row => row.id === invite);
   const latestPreview = [...messages].reverse().find(row => row.preview && !messages.some(m => m.submitted === row.preview?.id))?.preview?.id;
   function dismiss() {
@@ -364,11 +385,7 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
     setText(""); setMedia([]); setPlace(null); setTranscripts({}); setFailed([]); setError(""); setAnnouncement("");
   }
   return <section className="chat-wrap">
-    {admin && <div className="page-heading chat-title"><div>
-      <h1>Department assistant</h1>
-      <p>Look up complaints, review your queue, and coordinate work.</p>
-    </div></div>}
-    <div className={`chat-layout ${admin ? "with-queue" : ""}`}>
+    <div className="chat-layout">
     <div className="chat-panel">
       <div className="chat-scroll">
         <div className="sr-only" role="status" aria-live="polite">{announcement}</div>
@@ -378,10 +395,14 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
           {!params.has("history") && <Link to="?history=1" onClick={() => {setStartOver(false); setFirstTurn(null);}}>{resume || firstTurn ? "View history" : "Resume conversation"}</Link>}
           {(resume || firstTurn) && <button type="button" disabled={uploading || recording || pendingAudio} onClick={startFresh}>Start over</button>}
         </div>}
-        {admin && !messages.length && !history.isPending && <div className="chat-welcome"><span className="assistant-logo"><Sparkles size={28}/></span>
-          <h2>How can I help, {greeting}?</h2>
-          <div className="suggestions">{adminPrompts.map(({icon: Icon, text, prompt}) =>
-            <button key={text} onClick={() => turn(prompt)} disabled={busy}><Icon size={17}/>{text}<ArrowRight size={14}/></button>)}</div></div>}
+        {admin && !messages.length && !history.isPending && <div className="message assistant">
+          <span className="assistant-logo small"/>
+          <div className="message-content">
+            <div className="bubble">How can I help, {greeting}?</div>
+            <div className="suggestions">{adminPrompts.map(({icon: Icon, text, prompt}) =>
+              <button key={text} onClick={() => turn(prompt)} disabled={busy}><Icon size={17}/>{text}<ArrowRight size={14}/></button>)}</div>
+          </div>
+        </div>}
         {messages.map((message, index) => {
           const preview = message.preview;
           const submitted = preview && messages.some(row => row.submitted === preview.id);
@@ -389,7 +410,7 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
             {message.role === "assistant" && <span className="assistant-logo small"><Sparkles size={17}/></span>}
             <div className="message-content">
               <div className="bubble">{message.text || (message.media_ids?.length ? "Shared evidence" : "Shared location")}
-                {!!message.media_ids?.length && <small><Paperclip size={13}/> {message.media_ids.length} attachment{message.media_ids.length === 1 ? "" : "s"}</small>}</div>
+                {!!message.media_ids?.length && <small><Paperclip size={13}/> {message.media_ids.length} attachment{message.media_ids.length === 1 ? "" : "s"}</small>}
               {preview && <article className="preview">
                 <h3><ShieldCheck size={19}/> Complaint preview</h3><p>{preview.description}</p>
                 <dl><div><dt>Location</dt><dd>{preview.location}</dd></div><div><dt>Department</dt><dd>{preview.department}</dd></div>
@@ -402,28 +423,25 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
                       selectedPin={pinDraft.pin} onPick={pin => setPinDraft({id: preview.id, pin})}/></Suspense>}</>}
                   <Button disabled={busy || (!!disclose[preview.id] && !preview.has_coordinates &&
                     !(pinDraft?.id === preview.id && pinDraft.pin))} onClick={() => approve(preview)}><Check size={16}/>Approve and submit</Button></>}
-              </article>}
+              </article>}</div>
               {message.needs === "location" && index === messages.length - 1 && <Button className="share-location" disabled={busy} onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
               {message.needs === "consistency" && index === messages.length - 1 && <Button variant="outline" disabled={busy} onClick={() => turn(text, {text_only: true})}>Continue with text only</Button>}
               {!!message.sources?.length && <div className="source-list">{message.sources.map(source =>
                 <details key={source.section}><summary>{source.section}</summary><p>{source.text}</p><small>{source.document}</small></details>)}</div>}
-              {!!message.items?.length && <div className="chat-issues">{message.items.map(item =>
-                <Link to={`?${new URLSearchParams({...Object.fromEntries(params), issue:item.id})}`} key={item.id}><span>{item.title || item.id}<small>{item.id} · {item.department}</small></span>
-                  <StatusTag status={item.status}/></Link>)}</div>}
             </div>
             {message.role === "user" && <UserAvatar/>}
           </div>;
         })}
         {optimistic && <div className="message user"><div className="bubble">{optimistic}</div><UserAvatar/></div>}
         {busy && <div className="message assistant"><span className="assistant-logo small"><Sparkles size={17}/></span>
-          <WaitingDots label="Amal is preparing a reply"/></div>}
+          <WaitingDots label="JanSetu is preparing a reply"/></div>}
         <div ref={bottom}/>
       </div>
       <form className="composer" onSubmit={(e: FormEvent) => {e.preventDefault(); void turn();}}>
         {(recording || pendingAudio) && <div className="voice-card">
           <span className="assistant-logo small"/>
           <div>{recording ? <>{seconds}s · {Math.ceil(bytes / 1024)} KB / {services.data?.audio_mb} MB
-            <small>Stop sends audio to {speech?.provider} for transcription. Amal does not save this clip.</small>
+            <small>Stop sends audio to {speech?.provider} for transcription. JanSetu does not save this clip.</small>
             <button type="button" className="text-link" onClick={cancelRecording}>Cancel recording</button>
           </> : "Transcribing audio"}</div>
           {recording
@@ -444,6 +462,13 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
           {place && <span><MapPin size={15}/>{place.label}<button type="button" aria-label="Remove location" disabled={busy} onClick={() => setPlace(null)}><X size={13}/></button></span>}
         </div>}
         <textarea ref={composer} rows={2} readOnly={busy} aria-invalid={text.length > 4000} value={text} onChange={e => setText(e.target.value)}
+          onPaste={event => {
+            if (admin) return;
+            const images = Array.from(event.clipboardData.files).filter(file => file.type.startsWith("image/"));
+            if (!images.length) return;
+            event.preventDefault();
+            void addFiles(images);
+          }}
           onKeyDown={e => {if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && sendReady) {e.preventDefault(); void turn();}}}
           aria-label="Message" placeholder={admin ? "Ask about a complaint or department work…" : "Type or Speak out your query"}/>
         <div className="composer-actions">
@@ -466,12 +491,8 @@ export function ChatPage({user, draft}: {user: Account; draft: ReturnType<typeof
         </div>
       </form>
     </div>
-    {admin && <aside className="panel assistant-queue"><SectionHead title="Priority queue"/>
-      <IssueRows issues={departmentQueue.data?.slice(0, 8) || []} admin onOpen={id => setParams({issue: id})}/>
-      <Link className="text-link queue-link" to="/admin/complaints">Open full queue <ArrowRight size={15}/></Link>
-    </aside>}
     </div>
-    {picker && <LocationPicker value={place} onClose={() => setPicker(false)} onSave={next => {setPlace(next); setPicker(false); composer.current?.focus();}}/>}
+    {picker && <LocationPicker value={place} onClose={() => setPicker(false)} onSave={next => {setPicker(false); void turn("", {}, {place: next}); composer.current?.focus();}}/>}
     {issue && <IssueDetail id={issue} admin={admin} onClose={dismiss}/>}
     {activeInvitation && <VerificationForm invitation={activeInvitation} onClose={dismiss}/>}
     {invite && invitations.error && <Dialog title="Verification invitation" onClose={dismiss}><QueryState query={invitations}/></Dialog>}
