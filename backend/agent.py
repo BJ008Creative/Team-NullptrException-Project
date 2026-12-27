@@ -339,7 +339,7 @@ def create_graph(db, user, conversation):
         db.add(draft)
         db.flush()
         approval.start(db, "intake", draft.id)
-        return {"result": {"text": "Review this report and say “submit it” to send it.",
+        return {"result": {"text": "Here's your complaint preview. Shall I submit it for you?",
                            "preview": {"id": draft.id, "description": text, "location": place["label"],
                                        "has_coordinates": place["lat"] is not None and place["lng"] is not None,
                                        "department": DEPARTMENTS[decision["category"]], "urgency": decision["urgency"],
@@ -350,7 +350,7 @@ def create_graph(db, user, conversation):
         passages = retrieve(db, state["text"]) if intent == "general_question" else []
         role_file = "admin" if user.role == "admin" else "citizen"
         prompt = (ROOT / "prompts/shared_rules.txt").read_text() + (ROOT / f"prompts/{role_file}_system_prompt.txt").read_text()
-        prompt += "\nReply in the language of the latest user message. Use only English or an Indian language. Use English when unclear. Keep replies brief and plain, without Markdown. Users can say submit it after a preview or reply fixed, still broken, or request community verification with a complaint ID. Never direct them to buttons or request coordinates. Do not claim the submission service is down or promise a later alert without a tool result. Routing: " + json.dumps(state["decision"])
+        prompt += "\nReply in the language of the latest user message. Use only English or an Indian language. Use English when unclear. Keep replies brief and plain, without Markdown. Users can approve a preview with a natural reply like yes or approve or reply fixed, still broken, or request community verification with a complaint ID. Never direct them to buttons or request coordinates. Do not claim the submission service is down or promise a later alert without a tool result. Routing: " + json.dumps(state["decision"])
         if intent == "cross_department_query":
             prompt += "\nAsk for a street or area if it is missing. Otherwise look up ongoing work with the tool before answering."
         if state.get("work_area"):

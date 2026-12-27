@@ -589,6 +589,16 @@ def test_configured_provider_failure_prompts_retry(client, login, monkeypatch):
     assert "retry" in response.json()["detail"]
 
 
+@pytest.mark.parametrize("reply", ["yes", "Yes, submit it!", "approve", "Yes, please", "go ahead"])
+def test_conversational_approval(client, login, reply):
+    login("citizen")
+    draft = chat(client, restart=True, text="Pothole at Mock Street")
+    assert "Shall I submit it for you?" in draft["text"]
+    receipt = chat(client, text=reply)
+    assert receipt["submitted"] == draft["preview"]["id"]
+    assert receipt["items"][0]["id"] in receipt["text"]
+
+
 def test_chat_repair_and_voice_guard(client, login):
     from backend.main import validate_speech
     from fastapi import HTTPException

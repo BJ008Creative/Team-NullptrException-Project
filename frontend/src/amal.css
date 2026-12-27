@@ -271,7 +271,15 @@
 .shell .assistant-logo::before {display:none}
 .assistant-logo {background:#31600d url("/jansetu-logo.png") center/cover no-repeat !important}
 .assistant-logo svg {display:none}
-.message .bubble .preview {margin-top:10px;background:transparent;border:0;padding:0;box-shadow:none}
+.message .bubble .preview {
+  margin:0; padding:0; background:transparent; border:0; box-shadow:none;
+  grid-template-columns:minmax(0,1fr); gap:12px; line-height:1.5;
+}
+.chat-scroll .preview dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,145px),1fr)); gap:10px 20px; }
+.chat-scroll .preview dl > div { min-width:0; }
+.chat-scroll .bubble .preview dl dt { font-size:.84em; }
+.chat-scroll .bubble .preview dl dd { margin:0; font-weight:500; }
+.chat-scroll .bubble .preview p.approval-question { border-top:1px solid #31600d33; padding-top:12px; font-weight:500; }
 
 .chat-scroll .message .bubble { font-weight:400; }
 .chat-scroll .bubble .preview :is(h3,p,dt,dd,small,.text-success,.check,.button) {

@@ -521,7 +521,7 @@ def history(db: Db, user: Account, thread: str = "main"):
 SUBMIT = re.compile(
     r"(?:(?:yes[, ]+|please |go ahead and )*(?:submit|send|file|approve|confirm)(?: and submit)?"
     r"(?: (?:it|this|that|(?:my |the |this )?(?:complaint|report|request)))?(?: now| please| kar do| karo)?"
-    r"|yes|हाँ|हां|जमा कर दो|सबमिट करो|জমা দিন)[.! ]*", re.I)
+    r"|(?:yes|yeah|yep|sure|ok(?:ay)?)(?:,? (?:please|go ahead))?|go ahead|approved|हाँ|हां|जमा कर दो|सबमिट करो|জমা দিন)[.! ]*", re.I)
 REPAIR = re.compile(
     r"(?:please )?(?:(?P<first>CV-[A-F0-9]{4,8})[,: ]+)?"
     r"(?P<action>confirm(?: the)? repair|confirm|(?:(?:it|this|the issue|the problem|the repair|the road|the pothole) (?:is |has been |was )|it's )?(?:fixed|resolved|not fixed|still broken|still not fixed|unresolved|not resolved|still unresolved)|dispute|request community verification|ask the community)"

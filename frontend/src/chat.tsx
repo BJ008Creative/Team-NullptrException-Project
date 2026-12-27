@@ -465,18 +465,20 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
         </div>}
         {thread.map((message, index) => {
           const preview = message.preview;
-          const submitted = preview && messages.some(row => row.submitted === preview.id);
+          const pending = preview && message === messages.at(-1) && latestPreview === preview.id;
           return <div key={index} className={`message ${message.role}`}>
             {message.role === "assistant" && <span className="assistant-logo small"><Sparkles size={17}/></span>}
             <div className="message-content">
-              <div className="bubble">{message.text || (message.media_ids?.length ? "Shared evidence" : "Shared location")}
+              <div className="bubble">{!preview && (message.text || (message.media_ids?.length ? "Shared evidence" : "Shared location"))}
                 {!!message.media_ids?.length && <small><Paperclip size={13}/> {message.media_ids.length} attachment{message.media_ids.length === 1 ? "" : "s"}</small>}
               {preview && <article className="preview">
-                <h3><ShieldCheck size={19}/> Complaint preview</h3><p>{preview.description}</p>
-                <dl><div><dt>Location</dt><dd>{place?.label || preview.location}</dd></div><div><dt>Department</dt><dd>{preview.department}</dd></div>
-                <div><dt>Evidence</dt><dd>{preview.evidence_count} file(s)</dd></div></dl>
-                {submitted ? <span className="text-success"><Check size={17}/> Submitted</span> :
-                  message === messages.at(-1) && latestPreview === preview.id && <><label className="check"><input type="checkbox" checked={!!disclose[preview.id]}
+                <h3><ShieldCheck size={19}/> {pending ? "Here's your complaint preview." : "Complaint preview"}</h3>
+                <p>{preview.description}</p>
+                <dl><div><dt>Location</dt><dd>{(pending && place?.label) || preview.location}</dd></div><div><dt>Department</dt><dd>{preview.department}</dd></div>
+                {preview.evidence_count > 0 && <div><dt>Evidence</dt><dd>{preview.evidence_count} {preview.evidence_count === 1 ? "file" : "files"}</dd></div>}</dl>
+                {pending && <>
+                  <p className="approval-question">Shall I submit it for you?</p>
+                  <label className="check"><input type="checkbox" checked={!!disclose[preview.id]}
                     onChange={e => setDisclose(current => ({...current, [preview.id]: e.target.checked}))}/> Show the approximate issue on the public map</label>
                   {disclose[preview.id] && <><Button type="button" variant="outline" onClick={() => setPinDraft({id: preview.id})}>Choose public map pin</Button>
                     {pinDraft?.id === preview.id && <Suspense fallback={<p>Loading map…</p>}><PinMap issues={[]} compact
@@ -486,7 +488,7 @@ export function ChatPage({user, threadId}: {user: Account; threadId: string}) {
               </article>}</div>
               {message.needs === "location" && message === messages.at(-1) && <Button className="share-location" disabled={busy} onClick={() => setPicker(true)}><MapPin size={16}/>Share location</Button>}
               {message.needs === "consistency" && message === messages.at(-1) && <Button variant="outline" disabled={busy} onClick={() => turn(text, {text_only: true})}>Continue with text only</Button>}
-              {!!message.items?.length && <div className="chat-issues">{message.items.map(item =>
+              {!message.submitted && !!message.items?.length && <div className="chat-issues">{message.items.map(item =>
                 <Link to={`?${new URLSearchParams({...Object.fromEntries(params), issue:item.id})}`} key={item.id}><span>{item.title || item.id}<small>{item.id} · {item.department}</small></span>
                   <StatusTag status={item.status}/></Link>)}</div>}
             </div>
